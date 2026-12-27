@@ -904,13 +904,7 @@ pub fn pointer_is_outside(h: isize) -> bool {
     }
 }
 
-fn clip_to_screen_edge(
-    hwnd: HWND,
-    width: i32,
-    height: i32,
-    [left, top, right, bottom]: [i32; 4],
-    collapse: f32,
-) {
+fn clip_to_screen_edge(hwnd: HWND, width: i32, height: i32, [left, top, right, bottom]: [i32; 4]) {
     unsafe {
         if left == 0 && top == 0 && right == width && bottom == height {
             let mut current: RECT = zeroed();
@@ -918,21 +912,32 @@ fn clip_to_screen_edge(
                 SetWindowRgn(hwnd, null_mut(), 1);
             }
         } else {
-            // The exposed strip is cut from the middle of the paper, so it
-            // needs its own corners. Keep the region within the visible strip.
-            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
-            let diameter = (2. * crate::design::CONTROL_RADIUS * scale * collapse).round() as i32;
-            let diameter = diameter.min(right - left).min(bottom - top);
-            let clip = if diameter > 1 {
-                CreateRoundRectRgn(left, top, right, bottom, diameter, diameter)
-            } else {
-                CreateRectRgn(left, top, right, bottom)
-            };
+            let clip = CreateRectRgn(left, top, right, bottom);
             if !clip.is_null() && SetWindowRgn(hwnd, clip, 1) == 0 {
                 DeleteObject(clip as _);
             }
         }
     }
+}
+
+fn dock_surface(
+    [left, top, right, bottom]: [i32; 4],
+    width: i32,
+    edge: i32,
+    scale: f32,
+) -> gpui::Bounds<gpui::Pixels> {
+    // Keep the screen-facing side of the paper at its original window edge.
+    // The work-area clip hides it naturally as the window moves offscreen.
+    let left = if edge == -1 { 0 } else { left };
+    let right = if edge == 1 { width } else { right };
+    let top = if edge == TOP_EDGE { 0 } else { top };
+    gpui::Bounds::from_corners(
+        gpui::point(gpui::px(left as f32 / scale), gpui::px(top as f32 / scale)),
+        gpui::point(
+            gpui::px(right as f32 / scale),
+            gpui::px(bottom as f32 / scale),
+        ),
+    )
 }
 
 fn tray_menu_rect(x: i32, y: i32, width: f32, height: f32, frame: [i32; 2]) -> ([i32; 4], f32) {
@@ -1106,7 +1111,6 @@ pub fn clip_tray_menu(h: isize, columns: TrayColumns, submenu: Option<f32>) {
     unsafe {
         let [window_x, window_y, _, _] = rect(h);
         let scale = GetDpiForWindow(h as _).max(96) as f32 / 96.;
-        let radius = (crate::design::POPUP_RADIUS * scale).round() as i32;
         let mut client: RECT = zeroed();
         {
             let mut origin = POINT { x: 0, y: 0 };
@@ -1124,16 +1128,18 @@ pub fn clip_tray_menu(h: isize, columns: TrayColumns, submenu: Option<f32>) {
                 let main_height = ((columns.main_height * scale).round() as i32).min(client.bottom);
                 let submenu_height =
                     ((submenu.unwrap_or(0.) * scale).ceil() as i32).min(client.bottom);
-                let panel_region = |x, y, width: i32, height: i32| {
-                    let diameter = (2 * radius).min(width).min(height);
-                    CreateRoundRectRgn(x, y, x + width, y + height, diameter, diameter)
-                };
-                // Clip the HWND and its hit area to the two painted panels.
-                let region = panel_region(main_x, main_y, main_width, main_height);
+                // Clip only the unused space around the panels. GPUI draws the
+                // rounded corners with alpha inside these rectangular regions.
+                let region =
+                    CreateRectRgn(main_x, main_y, main_x + main_width, main_y + main_height);
                 if !region.is_null() {
                     if submenu_width > 0 && submenu_height > 0 {
-                        let child =
-                            panel_region(submenu_x, client_y, submenu_width, submenu_height);
+                        let child = CreateRectRgn(
+                            submenu_x,
+                            client_y,
+                            submenu_x + submenu_width,
+                            client_y + submenu_height,
+                        );
                         if !child.is_null() {
                             CombineRgn(region, region, child, RGN_OR);
                             DeleteObject(child as _);
@@ -1196,7 +1202,7 @@ pub fn foreground_is_outside(hwnd: isize) -> bool {
 }
 const FOLDED_WIDTH: i32 = 168;
 const FOLDED_HEIGHT: i32 = 144;
-const EXPOSED_STRIP: i32 = 16;
+const EXPOSED_STRIP: f32 = 16.;
 
 pub struct Placement {
     bounds: [i32; 4],
@@ -1206,13 +1212,15 @@ pub struct Placement {
 pub fn placement(n: &Note, h: isize, fold: bool) -> Placement {
     let r = n.rect.unwrap_or_else(|| rect(h));
     let a = work(r);
+    let scale = unsafe { GetDpiForWindow(h as _) }.max(96) as f32 / 96.;
+    let exposed_strip = (EXPOSED_STRIP * scale).round() as i32;
     let full_width = r[2].max(MIN_NOTE_WIDTH).min(a.right - a.left);
     let w = full_width;
     let height = r[3].max(MIN_NOTE_HEIGHT).min(a.bottom - a.top);
     let tab_width = FOLDED_WIDTH.min(w);
     let tab_height = FOLDED_HEIGHT.min(height);
     let edge_x = match n.edge {
-        1 if fold => a.right - EXPOSED_STRIP,
+        1 if fold => a.right - exposed_strip,
         -1 => a.left,
         1 => a.right - w,
         _ => r[0].clamp(a.left, a.right - w),
@@ -1271,7 +1279,7 @@ pub fn placement(n: &Note, h: isize, fold: bool) -> Placement {
         (
             along_edge - if fold { (w - tab_width) / 2 } else { 0 },
             if fold {
-                a.top - height + EXPOSED_STRIP
+                a.top - height + exposed_strip
             } else {
                 a.top
             },
@@ -1279,7 +1287,7 @@ pub fn placement(n: &Note, h: isize, fold: bool) -> Placement {
     } else {
         (
             if fold && n.edge == -1 {
-                edge_x - w + EXPOSED_STRIP
+                edge_x - w + exposed_strip
             } else {
                 edge_x
             },
@@ -1306,7 +1314,14 @@ pub fn animations_enabled() -> bool {
 }
 
 impl Placement {
-    pub fn apply(&self, n: &Note, h: isize, fold: bool, start: [i32; 4], progress: f32) {
+    pub fn apply(
+        &self,
+        n: &Note,
+        h: isize,
+        fold: bool,
+        start: [i32; 4],
+        progress: f32,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
         let done = progress >= 1.0;
         let [target_x, target_y, w, height] = self.bounds;
         let eased = if done {
@@ -1327,7 +1342,7 @@ impl Placement {
         let y = position(start[1], target_y);
         unsafe {
             if IsWindow(h as _) == 0 {
-                return;
+                return None;
             }
             // Updating the existing subclass changes its reference data before
             // Windows recalculates the non-client area for the new bounds.
@@ -1387,7 +1402,7 @@ impl Placement {
                 [0, 0, w, height]
             };
             // Resize the visible region while keeping GPUI's layout size fixed.
-            clip_to_screen_edge(h as _, w, height, clip, collapse);
+            clip_to_screen_edge(h as _, w, height, clip);
             let temporary_top = TRAY_REVEALED.with_borrow(|notes| notes.contains(&h));
             let top = if fold || n.pin || temporary_top || !done {
                 HWND_TOPMOST
@@ -1418,6 +1433,10 @@ impl Placement {
                 track_pointer_leave(h as _, false);
                 watch_dock_pointer(h as _);
             }
+            (fold || !done).then(|| {
+                let scale = GetDpiForWindow(h as _).max(96) as f32 / 96.;
+                dock_surface(clip, w, n.edge, scale)
+            })
         }
     }
 }

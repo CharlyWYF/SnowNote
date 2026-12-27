@@ -27,6 +27,19 @@ pub fn placeholder_color(paper: PaperColor) -> Hsla {
     Hsla::from(rgb(paper.muted())).opacity(0.72)
 }
 
+pub fn paper_surface(paper: PaperColor, opacity: f32) -> Div {
+    div()
+        .opacity(opacity)
+        .bg(rgb(paper.rgb()))
+        .rounded(px(PAPER_RADIUS))
+        .border_1()
+        .border_color(rgba(if paper.is_light() {
+            0x25283138
+        } else {
+            0xffffff21
+        }))
+}
+
 pub fn dock_easing(progress: f32) -> f32 {
     let sample = |t: f32, first: f32, second: f32| {
         let rest = 1. - t;

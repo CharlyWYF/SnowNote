@@ -50,6 +50,8 @@ pub struct Panel {
     pub note: Note,
     pub win: isize,
     pub folded: bool,
+    dock_surface: Option<Bounds<Pixels>>,
+    dock_settled: bool,
     pub editing: bool,
     pub dirty: bool,
     pub focus_after_layout: bool,
@@ -191,6 +193,8 @@ impl Panel {
             rename_error: None,
             format,
             folded,
+            dock_surface: None,
+            dock_settled: false,
             editing: false,
             dirty: false,
             focus_after_layout: false,
@@ -722,7 +726,19 @@ impl Panel {
                     if elapsed >= 1. {
                         break;
                     }
-                    placement.apply(&note, hwnd, folded, start, elapsed);
+                    let surface = placement.apply(&note, hwnd, folded, start, elapsed);
+                    if !weak
+                        .update(cx, |panel, cx| {
+                            if panel.layout_generation != generation {
+                                return false;
+                            }
+                            panel.set_dock_surface(surface, false, cx);
+                            true
+                        })
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
                     Timer::after(design::DOCK_FRAME_INTERVAL).await;
                     if !weak
                         .update(cx, |panel, _| panel.layout_generation == generation)
@@ -732,9 +748,15 @@ impl Panel {
                     }
                 }
             }
-            placement.apply(&note, hwnd, folded, start, 1.);
+            let surface = placement.apply(&note, hwnd, folded, start, 1.);
             if weak
-                .update(cx, |panel, _| std::mem::take(&mut panel.focus_after_layout))
+                .update(cx, |panel, cx| {
+                    if panel.layout_generation != generation {
+                        return false;
+                    }
+                    panel.set_dock_surface(surface, folded, cx);
+                    std::mem::take(&mut panel.focus_after_layout)
+                })
                 .unwrap_or(false)
             {
                 send(Command::Focus(note.id));
@@ -745,6 +767,19 @@ impl Panel {
         })
         .detach();
     }
+    fn set_dock_surface(
+        &mut self,
+        surface: Option<Bounds<Pixels>>,
+        settled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dock_surface != surface || self.dock_settled != settled {
+            self.dock_surface = surface;
+            self.dock_settled = settled;
+            cx.notify();
+        }
+    }
+
     pub fn fold(&mut self, cx: &mut Context<Self>) {
         if self.note.edge != 0 && !self.folded {
             native::hide_tooltip(self.win);
@@ -1331,6 +1366,40 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let paper = self.note.paper;
+        let opacity = f32::from(self.note.opacity_percent()) / 100.;
+        let background = design::paper_surface(paper, 1.).absolute();
+        let background = if let Some(surface) = self.dock_surface {
+            background
+                .left(surface.left())
+                .top(surface.top())
+                .w(surface.size.width)
+                .h(surface.size.height)
+        } else {
+            background.inset_0()
+        };
+        let surface = div()
+            .id("paper-surface")
+            .relative()
+            .size_full()
+            .opacity(opacity)
+            .on_drag_move(
+                cx.listener(|panel, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    if panel.folded
+                        && event.bounds.contains(&event.event.position)
+                        && event
+                            .drag(cx)
+                            .paths()
+                            .iter()
+                            .any(|path| attachments::is_image_file(path))
+                    {
+                        panel.unfold(true, cx);
+                    }
+                }),
+            )
+            .child(background);
+        if self.folded && self.dock_settled && self.dock_surface.is_some() {
+            return surface.into_any_element();
+        }
         let accent: Hsla = rgb(paper.accent_color(cx.global::<Accent>().rgb())).into();
         let title_field =
             if let Some(rename) = self.rename_input.as_ref().map(|editor| &editor.input) {
@@ -1632,23 +1701,17 @@ impl Render for Panel {
             && self.rename_input.is_none()
             && !self.color_picker_open
             && self.input.read(cx).focus_handle(cx).is_focused(w);
-        div()
+        let content = div()
             .id("paper")
-            .opacity(f32::from(self.note.opacity_percent()) / 100.)
+            .relative()
+            .border_1()
+            .border_color(transparent_black())
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(paper.rgb()))
-            .rounded(px(design::PAPER_RADIUS))
             .text_color(rgb(paper.foreground()))
             .text_size(px(15.))
             .line_height(px(24.))
-            .border_1()
-            .border_color(rgba(if paper.is_light() {
-                0x25283138
-            } else {
-                0xffffff21
-            }))
             .on_hover(cx.listener(|v, inside: &bool, _, cx| {
                 if !v.folded {
                     if *inside {
@@ -1738,7 +1801,7 @@ impl Render for Panel {
                     ),
                 )
                 .with_priority(1)
-            }))
-            .into_any_element()
+            }));
+        surface.child(content).into_any_element()
     }
 }
