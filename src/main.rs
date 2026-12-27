@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod attachments;
+mod design;
 mod icons;
 mod markdown;
 mod markdown_preview;
@@ -22,6 +24,11 @@ enum Command {
     New,
     Open,
     OpenPath(std::path::PathBuf),
+    PickImages(u64),
+    PickedImages(u64, Vec<std::path::PathBuf>),
+    OpenImage(std::path::PathBuf),
+    SaveImage(std::path::PathBuf),
+    SavedImage,
     Focus(u64),
     Show(u64),
     Restore(u64),
@@ -113,6 +120,7 @@ impl AppState {
         match cx.open_window(
             WindowOptions {
                 kind: WindowKind::PopUp,
+                window_background: WindowBackgroundAppearance::Transparent,
                 titlebar: None,
                 show: true,
                 focus: false,
@@ -127,20 +135,31 @@ impl AppState {
                 })),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| TrayMenu::new(notes, accent, (x, y), window, cx)),
+            |window, cx| cx.new(|cx| TrayMenu::new(notes, accent, window, cx)),
         ) {
             Ok(menu) => {
                 self.tray_menu = Some(menu);
                 cx.spawn(async move |cx| {
-                    let Ok(Ok(hwnd)) = cx.update(|cx| {
+                    let Ok(Ok((hwnd, submenu_height))) = cx.update(|cx| {
                         menu.update(cx, |menu, window, _| {
                             menu.focus(window);
-                            native::hwnd(window)
+                            (native::hwnd(window), menu.max_submenu_height())
                         })
                     }) else {
                         return;
                     };
-                    native::show_tray_menu(hwnd, x, y, TrayMenu::WIDTH, TrayMenu::MAIN_HEIGHT);
+                    if let Some(columns) = native::show_tray_menu(
+                        hwnd,
+                        x,
+                        y,
+                        TrayMenu::WIDTH,
+                        TrayMenu::MAIN_HEIGHT,
+                        submenu_height,
+                    ) {
+                        let _ = cx.update(|cx| {
+                            menu.update(cx, |menu, _, cx| menu.set_columns(columns, cx))
+                        });
+                    }
                 })
                 .detach();
             }
@@ -250,6 +269,86 @@ impl AppState {
     }
     fn handle(&mut self, c: Command, cx: &mut App) {
         match c {
+            Command::OpenImage(path) => {
+                cx.spawn(async move |_| {
+                    if let Err(err) = native::open_image(&path) {
+                        error(err);
+                    }
+                })
+                .detach();
+                return;
+            }
+            Command::SaveImage(path) => {
+                if self.picking {
+                    return;
+                }
+                self.picking = true;
+                cx.spawn(async move |_| {
+                    let filename = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("图片");
+                    let mut dialog = rfd::AsyncFileDialog::new().set_file_name(filename);
+                    if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
+                        dialog = dialog.add_filter("图片", &[ext]);
+                    }
+                    if let Some(destination) = dialog.save_file().await {
+                        let result = std::fs::read(&path)
+                            .and_then(|bytes| storage::write(destination.path(), &bytes));
+                        if let Err(err) = result {
+                            error(format!("无法另存图片。\n{err}"));
+                        }
+                    }
+                    send(Command::SavedImage);
+                })
+                .detach();
+                return;
+            }
+            Command::SavedImage => {
+                self.picking = false;
+                return;
+            }
+            Command::PickImages(id) => {
+                if self.picking {
+                    return;
+                }
+                self.picking = true;
+                cx.spawn(async move |_| {
+                    let files = rfd::AsyncFileDialog::new()
+                        .add_filter("图片", &attachments::IMAGE_EXTENSIONS)
+                        .pick_files()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|file| file.path().to_owned())
+                        .collect();
+                    send(Command::PickedImages(id, files));
+                })
+                .detach();
+                return;
+            }
+            Command::PickedImages(id, files) => {
+                self.picking = false;
+                if !files.is_empty()
+                    && let Some(live) = self.live.get(&id)
+                {
+                    let _ = live.window.update(cx, |_, window, cx| {
+                        live.view.update(cx, |panel, cx| {
+                            panel.insert_images(
+                                files
+                                    .into_iter()
+                                    .map(attachments::ImageInput::File)
+                                    .collect(),
+                                None,
+                                window,
+                                cx,
+                            );
+                        });
+                        window.activate_window();
+                    });
+                }
+                return;
+            }
             Command::Open | Command::SaveAs(_) => {
                 if self.picking {
                     return;
@@ -492,8 +591,14 @@ impl Render for TrayHost {
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--register-txt" {
-        if let Err(e) = shell_files::register() {
-            error(format!("无法注册 TXT 打开方式。\n{e}"));
+        if shell_files::register().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.len() == 2 && args[0] == "--close-for-upgrade" {
+        if shell_files::close_for_upgrade(std::path::Path::new(&args[1])).is_err() {
+            std::process::exit(1);
         }
         return;
     }

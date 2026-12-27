@@ -17,8 +17,20 @@ pub struct Note {
     pub edge: i32,
     pub rect: Option<[i32; 4]>,
     pub paper: PaperColor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opacity_percent: Option<u8>,
     pub auto_name: bool,
     pub pending_file: bool,
+}
+
+impl Note {
+    pub const MIN_OPACITY_PERCENT: u8 = 20;
+
+    pub fn opacity_percent(&self) -> u8 {
+        self.opacity_percent
+            .unwrap_or(100)
+            .clamp(Self::MIN_OPACITY_PERCENT, 100)
+    }
 }
 
 const UNTITLED: &str = "未命名便签";
@@ -271,7 +283,11 @@ impl PaperColor {
         fn luminance(color: u32) -> f32 {
             let linear = |shift: u32| {
                 let v = ((color >> shift) & 255) as f32 / 255.;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
             };
             0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
         }
@@ -345,7 +361,6 @@ impl Accent {
     pub fn rgb(self) -> u32 {
         Self::PALETTE[self as usize].2
     }
-
 }
 
 impl gpui::Global for Accent {}
@@ -392,9 +407,10 @@ impl Book {
             let canonical = fs::canonicalize(p).ok();
             if let Some(n) = self.notes.iter().find(|n| {
                 !n.pending_file
-                    && (n.path == *p || canonical.as_ref().is_some_and(|path| {
-                        fs::canonicalize(&n.path).is_ok_and(|existing| existing == *path)
-                    }))
+                    && (n.path == *p
+                        || canonical.as_ref().is_some_and(|path| {
+                            fs::canonicalize(&n.path).is_ok_and(|existing| existing == *path)
+                        }))
             }) {
                 return Ok(n.id);
             }

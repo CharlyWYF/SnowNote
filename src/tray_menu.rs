@@ -1,8 +1,13 @@
-use crate::{APP_NAME, Command, native, storage::Accent};
+use crate::{
+    APP_NAME, Command,
+    design::{self, Surface},
+    native,
+    storage::Accent,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Main,
     Notes,
@@ -13,13 +18,13 @@ pub struct TrayMenu {
     notes: Vec<(u64, String)>,
     accent: Accent,
     page: Page,
+    columns: Option<native::TrayColumns>,
     focus: FocusHandle,
     was_active: bool,
-    anchor: (i32, i32),
 }
 
 impl TrayMenu {
-    pub const WIDTH: f32 = 268.;
+    pub const WIDTH: f32 = 161.;
     const ROW_HEIGHT: f32 = 37.;
     const GAP: f32 = 4.;
     const PADDING: f32 = 8.;
@@ -35,7 +40,6 @@ impl TrayMenu {
     pub fn new(
         notes: Vec<(u64, String)>,
         accent: Accent,
-        anchor: (i32, i32),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -51,9 +55,9 @@ impl TrayMenu {
             notes,
             accent,
             page: Page::Main,
+            columns: None,
             focus: cx.focus_handle(),
             was_active: window.is_window_active(),
-            anchor,
         }
     }
 
@@ -61,22 +65,41 @@ impl TrayMenu {
         self.focus.focus(window);
     }
 
-    fn set_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = page;
-        let height = self.page_height();
-        let (x, y) = self.anchor;
-        let hwnd = native::hwnd(window);
-        // Let the click handler finish before SetWindowPos sends WM_SIZE
-        // back into GPUI.
-        cx.spawn(async move |_, _| {
-            native::resize_tray_menu(hwnd, x, y, Self::WIDTH, height);
-        })
-        .detach();
+    pub fn max_submenu_height(&self) -> f32 {
+        self.page_height(Page::Notes)
+            .max(self.page_height(Page::Accent))
+    }
+
+    pub fn set_columns(&mut self, columns: native::TrayColumns, cx: &mut Context<Self>) {
+        self.columns = Some(columns);
         cx.notify();
     }
 
-    fn page_height(&self) -> f32 {
-        match self.page {
+    fn set_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == page {
+            return;
+        }
+        let Some(columns) = self.columns else {
+            return;
+        };
+        self.page = page;
+        let submenu = (page != Page::Main).then(|| self.page_height(page));
+        let hwnd = native::hwnd(window);
+        let weak = cx.weak_entity();
+        // Commit the hit region just before the frame that paints the submenu.
+        window.on_next_frame(move |_, cx| {
+            if weak
+                .update(cx, |menu, _| menu.page == page)
+                .unwrap_or(false)
+            {
+                native::clip_tray_menu(hwnd, columns, submenu);
+            }
+        });
+        cx.notify();
+    }
+
+    fn page_height(&self, page: Page) -> f32 {
+        match page {
             Page::Main => Self::MAIN_HEIGHT,
             Page::Notes if self.notes.is_empty() => Self::FRAME_HEIGHT + 49.,
             Page::Notes => Self::list_height(self.notes.len()),
@@ -98,18 +121,19 @@ impl TrayMenu {
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         marker: impl IntoElement,
+        surface: Surface,
     ) -> Stateful<Div> {
         div()
             .id(id)
             .flex()
             .items_center()
-            .gap_3()
+            .gap_2()
             .h(px(Self::ROW_HEIGHT))
             .flex_shrink_0()
-            .px_3()
-            .rounded(px(7.))
+            .px_2()
+            .rounded(px(design::CONTROL_RADIUS))
             .cursor_pointer()
-            .hover(|row| row.bg(rgb(0x343a47)))
+            .hover(move |row| row.bg(rgb(surface.hover)))
             .child(
                 div()
                     .size(px(18.))
@@ -130,62 +154,100 @@ impl TrayMenu {
         label: &'static str,
         icon: &'static str,
         command: Command,
+        surface: Surface,
     ) -> impl IntoElement {
-        Self::row(id, label, Self::icon(icon, 0xcbd8f2)).on_click(move |_, window, _| {
-            window.remove_window();
-            native::send(command.clone());
-        })
+        Self::row(id, label, Self::icon(icon, surface.muted), surface).on_click(
+            move |_, window, _| {
+                window.remove_window();
+                native::send(command.clone());
+            },
+        )
     }
-}
-
-impl Render for TrayMenu {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn page_panel(
+        &self,
+        page: Page,
+        width: Pixels,
+        height: Pixels,
+        surface: Surface,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let separator = || {
             div()
                 .mx_2()
                 .my(px(Self::GAP))
                 .h(px(Self::SEPARATOR_HEIGHT))
                 .flex_shrink_0()
-                .bg(rgba(0xffffff19))
+                .bg(rgb(surface.border))
         };
-        let chevron = || div().text_color(rgb(0x9ba8bf)).text_sm().child("›");
-        let heading = match self.page {
+        let chevron = || {
+            div().text_color(rgb(surface.muted)).text_sm().child(
+                if self.columns.is_some_and(|columns| columns.submenu_left) {
+                    "‹"
+                } else {
+                    "›"
+                },
+            )
+        };
+        let heading = match page {
             Page::Main => APP_NAME,
             Page::Notes => "便签列表",
             Page::Accent => "强调色",
         };
         let mut body = div()
-            .id("tray-menu-body")
+            .id(("tray-menu-body", page as usize))
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .when(
-                window.viewport_size().height < px(self.page_height() - 2.),
-                |body| body.overflow_y_scroll(),
-            )
+            .when(height < px(self.page_height(page) - 2.), |body| {
+                body.overflow_y_scroll()
+            })
             .gap(px(Self::GAP));
-        match self.page {
+        match page {
             Page::Main => {
                 body = body
-                    .child(Self::command("new", "新建便签", "tray-new", Command::New))
+                    .child(Self::command(
+                        "new",
+                        "新建便签",
+                        "tray-new",
+                        Command::New,
+                        surface,
+                    ))
                     .child(Self::command(
                         "open",
                         "打开 TXT…",
                         "tray-open",
                         Command::Open,
+                        surface,
                     ))
                     .child(separator())
                     .child(
-                        Self::row("notes", "便签列表", Self::icon("tray-note", 0xcbd8f2))
-                            .child(chevron())
-                            .on_click(cx.listener(|menu, _, window, cx| {
+                        Self::row(
+                            "notes",
+                            "便签列表",
+                            Self::icon("tray-note", surface.muted),
+                            surface,
+                        )
+                        .when(self.page == Page::Notes, |row| row.bg(rgb(surface.hover)))
+                        .child(chevron())
+                        .on_hover(cx.listener(|menu, hovered: &bool, window, cx| {
+                            if *hovered {
                                 menu.set_page(Page::Notes, window, cx);
-                            })),
+                            }
+                        }))
+                        .on_click(cx.listener(|menu, _, window, cx| {
+                            menu.set_page(Page::Notes, window, cx);
+                        })),
                     )
                     .child(
-                        Self::row("accents", "强调色", Self::swatch(self.accent))
+                        Self::row("accents", "强调色", Self::swatch(self.accent), surface)
+                            .when(self.page == Page::Accent, |row| row.bg(rgb(surface.hover)))
                             .child(chevron())
+                            .on_hover(cx.listener(|menu, hovered: &bool, window, cx| {
+                                if *hovered {
+                                    menu.set_page(Page::Accent, window, cx);
+                                }
+                            }))
                             .on_click(cx.listener(|menu, _, window, cx| {
                                 menu.set_page(Page::Accent, window, cx);
                             })),
@@ -196,6 +258,7 @@ impl Render for TrayMenu {
                         "退出 SnowNote",
                         "tray-quit",
                         Command::Quit,
+                        surface,
                     ));
             }
             Page::Notes if self.notes.is_empty() => {
@@ -206,7 +269,7 @@ impl Render for TrayMenu {
                         .flex()
                         .items_center()
                         .px_3()
-                        .text_color(rgb(0xaeb8c8))
+                        .text_color(rgb(surface.muted))
                         .child("暂无打开的便签"),
                 );
             }
@@ -216,7 +279,8 @@ impl Render for TrayMenu {
                     Self::row(
                         ("note", id),
                         title.clone(),
-                        Self::icon("tray-note", 0xcbd8f2),
+                        Self::icon("tray-note", surface.muted),
+                        surface,
                     )
                     .on_click(move |_, window, _| {
                         window.remove_window();
@@ -226,9 +290,9 @@ impl Render for TrayMenu {
             }
             Page::Accent => {
                 body = body.children(Accent::PALETTE.into_iter().map(|(color, label, _)| {
-                    let mut row = Self::row(label, label, Self::swatch(color));
+                    let mut row = Self::row(label, label, Self::swatch(color), surface);
                     if color == self.accent {
-                        row = row.child(div().text_color(rgb(0xa7c7ff)).child("✓"));
+                        row = row.child(div().text_color(rgb(surface.accent)).child("✓"));
                     }
                     row.on_click(move |_, window, _| {
                         window.remove_window();
@@ -239,27 +303,18 @@ impl Render for TrayMenu {
         }
 
         div()
-            .id("tray-menu")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|menu, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    if matches!(menu.page, Page::Main) {
-                        window.remove_window();
-                    } else {
-                        menu.set_page(Page::Main, window, cx);
-                    }
-                }
-            }))
-            .size_full()
+            .w(width)
+            .h(height)
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(Self::GAP))
             .p(px(Self::PADDING))
-            .rounded(px(12.))
+            .rounded(px(design::POPUP_RADIUS))
             .border_1()
-            .border_color(rgb(0x424958))
-            .bg(rgb(0x22262f))
-            .text_color(rgb(0xf0f2f7))
+            .border_color(rgb(surface.border))
+            .bg(rgb(surface.background))
+            .text_color(rgb(surface.foreground))
             .text_size(px(14.))
             .child(
                 div()
@@ -269,25 +324,58 @@ impl Render for TrayMenu {
                     .h(px(Self::HEADER_HEIGHT))
                     .flex_shrink_0()
                     .px_2()
-                    .when(!matches!(self.page, Page::Main), |header| {
-                        header.child(
-                            div()
-                                .id("menu-back")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(25.))
-                                .rounded_md()
-                                .cursor_pointer()
-                                .hover(|button| button.bg(rgb(0x343a47)))
-                                .child("‹")
-                                .on_click(cx.listener(|menu, _, window, cx| {
-                                    menu.set_page(Page::Main, window, cx);
-                                })),
-                        )
-                    })
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(heading)),
             )
             .child(body)
+    }
+}
+
+impl Render for TrayMenu {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let surface = Surface::for_appearance(window.appearance());
+        let columns = self.columns.unwrap_or(native::TrayColumns {
+            main_width: Self::WIDTH,
+            main_height: Self::MAIN_HEIGHT,
+            ..Default::default()
+        });
+        let main = self
+            .page_panel(
+                Page::Main,
+                px(columns.main_width).min(viewport.width),
+                px(columns.main_height).min(viewport.height),
+                surface,
+                cx,
+            )
+            .mt(px(columns.main_top));
+        let submenu = (self.page != Page::Main && columns.submenu_width > 0.).then(|| {
+            self.page_panel(
+                self.page,
+                px(columns.submenu_width),
+                px(self.page_height(self.page)).min(viewport.height),
+                surface,
+                cx,
+            )
+        });
+        let row = div()
+            .id("tray-menu")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|menu, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" if menu.page == Page::Main => window.remove_window(),
+                    "escape" | "left" if menu.page != Page::Main => {
+                        menu.set_page(Page::Main, window, cx)
+                    }
+                    _ => {}
+                }
+            }))
+            .size_full()
+            .flex()
+            .items_start();
+        if columns.submenu_left {
+            row.children(submenu).child(main)
+        } else {
+            row.child(main).children(submenu)
+        }
     }
 }

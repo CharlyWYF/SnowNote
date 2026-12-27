@@ -19,7 +19,222 @@ use windows_sys::Win32::{
     },
 };
 
-pub const NOTE_CORNER_RADIUS: f32 = 15.;
+pub fn clipboard_has_image() -> bool {
+    use windows_sys::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_BITMAP};
+    unsafe { IsClipboardFormatAvailable(CF_BITMAP.into()) != 0 }
+}
+
+pub fn open_image(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(std::io::Error::other("Windows 无法用默认应用打开此图片。"));
+    }
+    Ok(())
+}
+
+pub fn copy_image_to_clipboard(owner: isize, path: &std::path::Path) -> std::io::Result<()> {
+    use image::{
+        ExtendedColorType, ImageEncoder,
+        codecs::{bmp::BmpEncoder, png::PngEncoder},
+    };
+    use windows_sys::Win32::System::{
+        DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+            SetClipboardData,
+        },
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        Ole::CF_DIB,
+    };
+    let image = image::open(path).map_err(std::io::Error::other)?;
+    let (width, height) = (image.width(), image.height());
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(
+            image.to_rgba8().as_raw(),
+            width,
+            height,
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(std::io::Error::other)?;
+    let mut bmp = Vec::new();
+    BmpEncoder::new(&mut bmp)
+        .encode(
+            image.to_rgb8().as_raw(),
+            width,
+            height,
+            ExtendedColorType::Rgb8,
+        )
+        .map_err(std::io::Error::other)?;
+    // PNG retains transparency. The DIB copy also pastes into older Windows applications.
+    unsafe {
+        let png_format = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        let formats = [(png_format, png.as_slice()), (CF_DIB.into(), &bmp[14..])];
+        let mut data = Vec::new();
+        let result = (|| {
+            for (format, bytes) in formats {
+                if format == 0 {
+                    continue;
+                }
+                let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+                if handle.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                data.push((format, handle));
+                let memory = GlobalLock(handle);
+                if memory.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), memory.cast(), bytes.len());
+                GlobalUnlock(handle);
+            }
+            if OpenClipboard(owner as _) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let result = if EmptyClipboard() == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                let before = data.len();
+                data.retain(|(format, handle)| SetClipboardData(*format, *handle).is_null());
+                if data.len() < before {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            };
+            CloseClipboard();
+            result
+        })();
+        for (_, handle) in data {
+            GlobalFree(handle);
+        }
+        result
+    }
+}
+
+pub fn clipboard_image_files() -> Vec<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows_sys::Win32::System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        Ole::CF_HDROP,
+    };
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return Vec::new();
+        }
+        let handle = GetClipboardData(CF_HDROP.into()) as HDROP;
+        let paths = if handle.is_null() {
+            Vec::new()
+        } else {
+            let count = DragQueryFileW(handle, u32::MAX, null_mut(), 0);
+            (0..count)
+                .filter_map(|index| {
+                    let len = DragQueryFileW(handle, index, null_mut(), 0);
+                    let mut path = vec![0; len as usize + 1];
+                    let length = DragQueryFileW(handle, index, path.as_mut_ptr(), len + 1);
+                    (length > 0)
+                        .then(|| PathBuf::from(OsString::from_wide(&path[..length as usize])))
+                })
+                .collect()
+        };
+        CloseClipboard();
+        paths
+            .into_iter()
+            .filter(|path| crate::attachments::is_image_file(path))
+            .collect()
+    }
+}
+
+pub fn clipboard_bitmap() -> std::io::Result<Option<Vec<u8>>> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    use windows_sys::Win32::System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        Ole::CF_BITMAP,
+    };
+    let bitmap = unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return Ok(None);
+        }
+        let handle = GetClipboardData(CF_BITMAP.into()) as HBITMAP;
+        let result = if handle.is_null() {
+            Ok(None)
+        } else {
+            read_clipboard_bitmap(handle).map(Some)
+        };
+        CloseClipboard();
+        result?
+    };
+    let Some((width, height, mut pixels)) = bitmap else {
+        return Ok(None);
+    };
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&pixels, width, height, ExtendedColorType::Rgba8)
+        .map_err(std::io::Error::other)?;
+    Ok(Some(png))
+}
+
+fn read_clipboard_bitmap(handle: HBITMAP) -> std::io::Result<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let mut bitmap: BITMAP = zeroed();
+        if GetObjectW(
+            handle as _,
+            size_of::<BITMAP>() as i32,
+            (&mut bitmap as *mut BITMAP).cast(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (width, height) = (bitmap.bmWidth, bitmap.bmHeight);
+        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 40_000_000 {
+            return Err(std::io::Error::other("剪贴板图片的尺寸不受支持。"));
+        }
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let lines = GetDIBits(
+            dc,
+            handle,
+            0,
+            height as u32,
+            pixels.as_mut_ptr().cast(),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(null_mut(), dc);
+        if lines != height {
+            return Err(std::io::Error::other("无法读取剪贴板图片。"));
+        }
+        Ok((width as u32, height as u32, pixels))
+    }
+}
+
 const FLOATING: usize = 0;
 const FOLDED: usize = 1;
 const ANIMATING: usize = 2;
@@ -89,7 +304,6 @@ fn dock_pointer_is_watched(hwnd: HWND) -> bool {
 struct Tooltip {
     owner: isize,
     window: HWND,
-    _text: Vec<u16>,
 }
 
 pub fn hide_tooltip(owner: isize) {
@@ -107,15 +321,34 @@ pub fn hide_tooltip(owner: isize) {
     }
 }
 
-pub fn show_tooltip(owner: isize, label: &str) {
-    show_tooltip_at(owner, label, false);
+pub fn show_tooltip(owner: isize, label: &str, surface: crate::design::Surface) {
+    show_tooltip_at(owner, label, false, surface);
 }
 
-pub fn show_tooltip_above_pointer(owner: isize, label: &str) {
-    show_tooltip_at(owner, label, true);
+pub fn show_tooltip_above_pointer(owner: isize, label: &str, surface: crate::design::Surface) {
+    show_tooltip_at(owner, label, true, surface);
 }
 
-fn show_tooltip_at(owner: isize, label: &str, above_pointer: bool) {
+unsafe extern "system" fn tooltip_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if message == WM_NCHITTEST {
+        return HTTRANSPARENT as LRESULT;
+    }
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+fn show_tooltip_at(
+    owner: isize,
+    label: &str,
+    above_pointer: bool,
+    surface: crate::design::Surface,
+) {
     if let Some(previous) = TOOLTIP.with_borrow_mut(Option::take) {
         unsafe {
             DestroyWindow(previous.window);
@@ -126,15 +359,11 @@ fn show_tooltip_at(owner: isize, label: &str, above_pointer: bool) {
         if IsWindow(owner as _) == 0 || GetCursorPos(&mut mouse) == 0 {
             return;
         }
-        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
-            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_WIN95_CLASSES,
-        });
         let window = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
-            TOOLTIPS_CLASSW,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            wide("STATIC").as_ptr(),
             null(),
-            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            WS_POPUP,
             0,
             0,
             0,
@@ -147,53 +376,156 @@ fn show_tooltip_at(owner: isize, label: &str, above_pointer: bool) {
         if window.is_null() {
             return;
         }
-        let mut text = wide(label);
-        let mut tool: TTTOOLINFOW = zeroed();
-        tool.cbSize = size_of::<TTTOOLINFOW>() as u32;
-        tool.uFlags = TTF_TRACK | TTF_ABSOLUTE;
-        tool.hwnd = owner as _;
-        tool.uId = 1;
-        tool.lpszText = text.as_mut_ptr();
-        let tool_ptr = (&mut tool as *mut TTTOOLINFOW) as LPARAM;
-        if SendMessageW(window, TTM_ADDTOOLW, 0, tool_ptr) == 0 {
+        SetWindowSubclass(window, Some(tooltip_proc), 1, 0);
+        let scale = GetDpiForWindow(owner as _).max(96) as f32 / 96.;
+        let area = work([mouse.x, mouse.y, 1, 1]);
+        let [owner_x, owner_y, owner_width, owner_height] = rect(owner);
+        let gap = (crate::design::TOOLTIP_WINDOW_GAP * scale).round() as i32;
+        let pointer_gap = (crate::design::TOOLTIP_POINTER_GAP * scale).round() as i32;
+        let place = |width: i32, height: i32| {
+            let x = (mouse.x - width / 2).clamp(area.left, (area.right - width).max(area.left));
+            let above = if above_pointer {
+                mouse.y - height - pointer_gap
+            } else {
+                owner_y - height - gap
+            };
+            let left = owner_x - width - gap;
+            let right = owner_x + owner_width + gap;
+            let below = owner_y + owner_height + gap;
+            let side_y =
+                (mouse.y - height / 2).clamp(area.top, (area.bottom - height).max(area.top));
+            if above >= area.top {
+                Some((x, above))
+            } else if right + width <= area.right {
+                Some((right, side_y))
+            } else if left >= area.left {
+                Some((left, side_y))
+            } else if below + height <= area.bottom {
+                Some((x, below))
+            } else {
+                None
+            }
+        };
+        if !paint_tooltip(window, label, surface, scale, place) {
             DestroyWindow(window);
             return;
         }
-        let size = SendMessageW(window, TTM_GETBUBBLESIZE, 0, tool_ptr) as u32;
-        let width = (size & 0xffff).max(28) as i32;
-        let height = (size >> 16).max(18) as i32;
-        let area = work([mouse.x, mouse.y, 1, 1]);
-        let x = (mouse.x - width / 2).clamp(area.left, (area.right - width).max(area.left));
-        let [owner_x, owner_y, owner_width, owner_height] = rect(owner);
-        let above = if above_pointer {
-            mouse.y - height - 16
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        TOOLTIP.replace(Some(Tooltip { owner, window }));
+    }
+}
+
+fn paint_tooltip(
+    window: HWND,
+    label: &str,
+    surface: crate::design::Surface,
+    scale: f32,
+    place: impl FnOnce(i32, i32) -> Option<(i32, i32)>,
+) -> bool {
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return false;
+        }
+        let font = CreateFontW(
+            -(13. * scale).round() as i32,
+            0,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            ANTIALIASED_QUALITY as u32,
+            0,
+            wide("Segoe UI").as_ptr(),
+        );
+        let old_font = if font.is_null() {
+            null_mut()
         } else {
-            owner_y - height - 4
+            SelectObject(dc, font as _)
         };
-        let left = owner_x - width - 4;
-        let right = owner_x + owner_width + 4;
-        let below = owner_y + owner_height + 4;
-        let side_y = (mouse.y - height / 2).clamp(area.top, (area.bottom - height).max(area.top));
-        let (x, y) = if above >= area.top {
-            (x, above)
-        } else if right + width <= area.right {
-            (right, side_y)
-        } else if left >= area.left {
-            (left, side_y)
-        } else if below + height <= area.bottom {
-            (x, below)
-        } else {
-            DestroyWindow(window);
-            return;
-        };
-        let position = (u32::from(x as u16) | (u32::from(y as u16) << 16)) as LPARAM;
-        SendMessageW(window, TTM_TRACKPOSITION, 0, position);
-        SendMessageW(window, TTM_TRACKACTIVATE, 1, tool_ptr);
-        TOOLTIP.replace(Some(Tooltip {
-            owner,
-            window,
-            _text: text,
-        }));
+        let text = wide(label);
+        let format = DT_SINGLELINE | DT_NOPREFIX;
+        let mut bounds: RECT = zeroed();
+        DrawTextW(dc, text.as_ptr(), -1, &mut bounds, format | DT_CALCRECT);
+        let pad_x = (8. * scale).round() as i32;
+        let pad_y = (4. * scale).round() as i32;
+        let width = bounds.right + 2 * pad_x;
+        let height = bounds.bottom + 2 * pad_y;
+        let painted = place(width, height).is_some_and(|(x, y)| {
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut data = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut data, null_mut(), 0);
+            if bitmap.is_null() {
+                return false;
+            }
+            let old_bitmap = SelectObject(dc, bitmap as _);
+            let count = (width * height) as usize;
+            std::slice::from_raw_parts_mut(data.cast::<u32>(), count).fill(surface.background);
+            let color = surface.foreground;
+            SetTextColor(dc, ((color & 255) << 16) | (color & 0xff00) | (color >> 16));
+            SetBkMode(dc, TRANSPARENT as i32);
+            let mut text_bounds = RECT {
+                left: pad_x,
+                top: pad_y,
+                right: width - pad_x,
+                bottom: height - pad_y,
+            };
+            DrawTextW(dc, text.as_ptr(), -1, &mut text_bounds, format);
+            GdiFlush();
+            let radius = (crate::design::TOOLTIP_RADIUS * scale).min(width.min(height) as f32 / 2.);
+            // Premultiplied alpha gives each corner a smooth edge.
+            for (index, pixel) in std::slice::from_raw_parts_mut(data.cast::<u32>(), count)
+                .iter_mut()
+                .enumerate()
+            {
+                let x = (index as i32 % width) as f32 + 0.5;
+                let y = (index as i32 / width) as f32 + 0.5;
+                let dx = (radius - x.min(width as f32 - x)).max(0.);
+                let dy = (radius - y.min(height as f32 - y)).max(0.);
+                let alpha = ((radius + 0.5 - dx.hypot(dy)).clamp(0., 1.) * 255.).round() as u32;
+                let channel = |shift: u32| (((*pixel >> shift) & 255) * alpha / 255) << shift;
+                *pixel = (alpha << 24) | channel(16) | channel(8) | channel(0);
+            }
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let result = UpdateLayeredWindow(
+                window,
+                null_mut(),
+                &POINT { x, y },
+                &SIZE {
+                    cx: width,
+                    cy: height,
+                },
+                dc,
+                &POINT { x: 0, y: 0 },
+                0,
+                &blend,
+                ULW_ALPHA,
+            ) != 0;
+            SelectObject(dc, old_bitmap);
+            DeleteObject(bitmap as _);
+            result
+        });
+        if !font.is_null() {
+            SelectObject(dc, old_font);
+            DeleteObject(font as _);
+        }
+        DeleteDC(dc);
+        painted
     }
 }
 
@@ -572,29 +904,31 @@ pub fn pointer_is_outside(h: isize) -> bool {
     }
 }
 
-fn round_window(h: HWND, width: i32, height: i32, radius: i32) {
-    if width <= 0 || height <= 0 {
-        return;
-    }
-    unsafe {
-        let diameter = (radius * 2).min(width).min(height).max(1);
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
-        if !region.is_null() && SetWindowRgn(h, region, 1) == 0 {
-            DeleteObject(region as _);
-        }
-    }
-}
-
-fn clip_to_screen_edge(hwnd: HWND, width: i32, height: i32, [left, top, right, bottom]: [i32; 4]) {
+fn clip_to_screen_edge(
+    hwnd: HWND,
+    width: i32,
+    height: i32,
+    [left, top, right, bottom]: [i32; 4],
+    collapse: f32,
+) {
     unsafe {
         if left == 0 && top == 0 && right == width && bottom == height {
             let mut current: RECT = zeroed();
             if GetWindowRgnBox(hwnd, &mut current) != ERROR {
-                SetWindowRgn(hwnd, null_mut(), 0);
+                SetWindowRgn(hwnd, null_mut(), 1);
             }
         } else {
-            let clip = CreateRectRgn(left, top, right, bottom);
-            if !clip.is_null() && SetWindowRgn(hwnd, clip, 0) == 0 {
+            // The exposed strip is cut from the middle of the paper, so it
+            // needs its own corners. Keep the region within the visible strip.
+            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+            let diameter = (2. * crate::design::CONTROL_RADIUS * scale * collapse).round() as i32;
+            let diameter = diameter.min(right - left).min(bottom - top);
+            let clip = if diameter > 1 {
+                CreateRoundRectRgn(left, top, right, bottom, diameter, diameter)
+            } else {
+                CreateRectRgn(left, top, right, bottom)
+            };
+            if !clip.is_null() && SetWindowRgn(hwnd, clip, 1) == 0 {
                 DeleteObject(clip as _);
             }
         }
@@ -612,8 +946,8 @@ fn tray_menu_rect(x: i32, y: i32, width: f32, height: f32, frame: [i32; 2]) -> (
         }
         let scale = dpi as f32 / 96.;
         let area = work([x, y, 1, 1]);
-        let width = ((width * scale).ceil() as i32 + frame[0])
-            .clamp(1, (area.right - area.left).max(1));
+        let width =
+            ((width * scale).ceil() as i32 + frame[0]).clamp(1, (area.right - area.left).max(1));
         let left = (x - width + 10).clamp(area.left, (area.right - width).max(area.left));
         let gap = (8. * scale).round() as i32;
         let above = (y - gap).clamp(area.top, area.bottom);
@@ -670,15 +1004,42 @@ pub fn tray_menu_bounds(x: i32, y: i32, width: f32, height: f32) -> [f32; 4] {
         height as f32 / scale,
     ]
 }
-pub fn show_tray_menu(h: isize, x: i32, y: i32, width: f32, height: f32) {
-    resize_tray_menu(h, x, y, width, height);
-    unsafe { SetForegroundWindow(h as _); }
+pub fn show_tray_menu(
+    h: isize,
+    x: i32,
+    y: i32,
+    width: f32,
+    height: f32,
+    submenu_height: f32,
+) -> Option<TrayColumns> {
+    let columns = layout_tray_menu(h, x, y, width, height, submenu_height)?;
+    clip_tray_menu(h, columns, None);
+    unsafe {
+        SetForegroundWindow(h as _);
+    }
+    Some(columns)
 }
 
-pub fn resize_tray_menu(h: isize, x: i32, y: i32, width: f32, height: f32) {
+#[derive(Clone, Copy, Default)]
+pub struct TrayColumns {
+    pub main_top: f32,
+    pub main_width: f32,
+    pub main_height: f32,
+    pub submenu_width: f32,
+    pub submenu_left: bool,
+}
+
+fn layout_tray_menu(
+    h: isize,
+    x: i32,
+    y: i32,
+    width: f32,
+    height: f32,
+    submenu_height: f32,
+) -> Option<TrayColumns> {
     unsafe {
         if IsWindow(h as _) == 0 {
-            return;
+            return None;
         }
         // GPUI applies non-client insets even to a titlebar-less popup.
         // The requested dimensions describe the client; SetWindowPos sizes the outer window.
@@ -692,7 +1053,39 @@ pub fn resize_tray_menu(h: isize, x: i32, y: i32, width: f32, height: f32) {
         } else {
             [0, 0]
         };
-        let ([left, top, width, height], scale) = tray_menu_rect(x, y, width, height, frame);
+        let ([main_left, main_top, main_width, main_height], scale) =
+            tray_menu_rect(x, y, width, height, frame);
+        let area = work([x, y, 1, 1]);
+        let mut columns = TrayColumns {
+            main_width: (main_width - frame[0]).max(1) as f32 / scale,
+            main_height: (main_height - frame[1]).max(1) as f32 / scale,
+            ..Default::default()
+        };
+        let (mut left, mut top, mut width, mut height) =
+            (main_left, main_top, main_width, main_height);
+        {
+            let available_right = area.right - (main_left + main_width);
+            let available_left = main_left - area.left;
+            let desired_width = (columns.main_width * scale).round() as i32;
+            columns.submenu_left =
+                available_right < desired_width && available_left > available_right;
+            let available = if columns.submenu_left {
+                available_left
+            } else {
+                available_right
+            };
+            let submenu_width = desired_width.min(available.max(0));
+            columns.submenu_width = submenu_width as f32 / scale;
+            width += submenu_width;
+            if columns.submenu_left {
+                left -= submenu_width;
+            }
+            height = height
+                .max((submenu_height * scale).ceil() as i32 + frame[1])
+                .min(area.bottom - area.top);
+            top = top.min(area.bottom - height);
+            columns.main_top = (main_top - top) as f32 / scale;
+        }
         if SetWindowPos(
             h as _,
             HWND_TOPMOST,
@@ -701,16 +1094,57 @@ pub fn resize_tray_menu(h: isize, x: i32, y: i32, width: f32, height: f32) {
             width,
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        ) == 0 {
-            return;
+        ) == 0
+        {
+            return None;
         }
-        let [_, _, actual_width, actual_height] = rect(h);
-        round_window(
-            h as _,
-            actual_width,
-            actual_height,
-            (12. * scale).round() as i32,
-        );
+        Some(columns)
+    }
+}
+
+pub fn clip_tray_menu(h: isize, columns: TrayColumns, submenu: Option<f32>) {
+    unsafe {
+        let [window_x, window_y, _, _] = rect(h);
+        let scale = GetDpiForWindow(h as _).max(96) as f32 / 96.;
+        let radius = (crate::design::POPUP_RADIUS * scale).round() as i32;
+        let mut client: RECT = zeroed();
+        {
+            let mut origin = POINT { x: 0, y: 0 };
+            if ClientToScreen(h as _, &mut origin) != 0 && GetClientRect(h as _, &mut client) != 0 {
+                let client_x = origin.x - window_x;
+                let client_y = origin.y - window_y;
+                let main_width = (columns.main_width * scale).round() as i32;
+                let submenu_width = (columns.submenu_width * scale).round() as i32;
+                let (main_x, submenu_x) = if columns.submenu_left {
+                    (client_x + submenu_width, client_x)
+                } else {
+                    (client_x, client_x + main_width)
+                };
+                let main_y = client_y + (columns.main_top * scale).round() as i32;
+                let main_height = ((columns.main_height * scale).round() as i32).min(client.bottom);
+                let submenu_height =
+                    ((submenu.unwrap_or(0.) * scale).ceil() as i32).min(client.bottom);
+                let panel_region = |x, y, width: i32, height: i32| {
+                    let diameter = (2 * radius).min(width).min(height);
+                    CreateRoundRectRgn(x, y, x + width, y + height, diameter, diameter)
+                };
+                // Clip the HWND and its hit area to the two painted panels.
+                let region = panel_region(main_x, main_y, main_width, main_height);
+                if !region.is_null() {
+                    if submenu_width > 0 && submenu_height > 0 {
+                        let child =
+                            panel_region(submenu_x, client_y, submenu_width, submenu_height);
+                        if !child.is_null() {
+                            CombineRgn(region, region, child, RGN_OR);
+                            DeleteObject(child as _);
+                        }
+                    }
+                    if SetWindowRgn(h as _, region, 0) == 0 {
+                        DeleteObject(region as _);
+                    }
+                }
+            }
+        }
     }
 }
 pub fn work([x, y, w, h]: [i32; 4]) -> RECT {
@@ -739,15 +1173,16 @@ pub fn snap_after_drag(n: &mut Note, r: [i32; 4]) {
     let left_gap = if n.edge == -1 { 6 } else { 12 };
     let right_gap = if n.edge == 1 { 6 } else { 12 };
     let top_gap = if n.edge == TOP_EDGE { 6 } else { 12 };
-    n.edge = if r[1] <= a.top + top_gap && r[1] - a.top <= (r[0] - a.left).min(a.right - r[0] - r[2]) {
-        TOP_EDGE
-    } else if r[0] <= a.left + left_gap {
-        -1
-    } else if r[0] + r[2] >= a.right - right_gap {
-        1
-    } else {
-        0
-    };
+    n.edge =
+        if r[1] <= a.top + top_gap && r[1] - a.top <= (r[0] - a.left).min(a.right - r[0] - r[2]) {
+            TOP_EDGE
+        } else if r[0] <= a.left + left_gap {
+            -1
+        } else if r[0] + r[2] >= a.right - right_gap {
+            1
+        } else {
+            0
+        };
     n.rect = Some(r);
 }
 
@@ -772,12 +1207,10 @@ pub fn placement(n: &Note, h: isize, fold: bool) -> Placement {
     let r = n.rect.unwrap_or_else(|| rect(h));
     let a = work(r);
     let full_width = r[2].max(MIN_NOTE_WIDTH).min(a.right - a.left);
-    let w = if fold { FOLDED_WIDTH.min(a.right - a.left) } else { full_width };
-    let height = if fold {
-        FOLDED_HEIGHT
-    } else {
-        r[3].max(MIN_NOTE_HEIGHT).min(a.bottom - a.top)
-    };
+    let w = full_width;
+    let height = r[3].max(MIN_NOTE_HEIGHT).min(a.bottom - a.top);
+    let tab_width = FOLDED_WIDTH.min(w);
+    let tab_height = FOLDED_HEIGHT.min(height);
     let edge_x = match n.edge {
         1 if fold => a.right - EXPOSED_STRIP,
         -1 => a.left,
@@ -787,9 +1220,16 @@ pub fn placement(n: &Note, h: isize, fold: bool) -> Placement {
     let top_dock = n.edge == TOP_EDGE;
     let (edge_line, start, end, preferred, span) = if top_dock {
         let full_left = r[0].clamp(a.left, a.right - full_width);
-        (a.top, a.left, a.right, full_left + (full_width - w) / 2, w)
+        let span = if fold { tab_width } else { w };
+        (a.top, a.left, a.right, full_left + (w - span) / 2, span)
     } else {
-        (edge_x, a.top, a.bottom, r[1], height)
+        (
+            edge_x,
+            a.top,
+            a.bottom,
+            r[1],
+            if fold { tab_height } else { height },
+        )
     };
     let along_edge = TABS.with_borrow_mut(|tabs| {
         let prior_tab = tabs.remove(&h);
@@ -797,7 +1237,11 @@ pub fn placement(n: &Note, h: isize, fold: bool) -> Placement {
         let preferred = preferred.clamp(start, limit);
         if !fold {
             return prior_tab.map_or(preferred, |(_, _, position)| {
-                let centered = if top_dock { position - (w - FOLDED_WIDTH.min(end - start)) / 2 } else { position };
+                let centered = if top_dock {
+                    position - (w - tab_width) / 2
+                } else {
+                    position
+                };
                 centered.clamp(start, limit)
             });
         }
@@ -824,9 +1268,23 @@ pub fn placement(n: &Note, h: isize, fold: bool) -> Placement {
         y
     });
     let (x, y) = if top_dock {
-        (along_edge, if fold { a.top - height + EXPOSED_STRIP } else { a.top })
+        (
+            along_edge - if fold { (w - tab_width) / 2 } else { 0 },
+            if fold {
+                a.top - height + EXPOSED_STRIP
+            } else {
+                a.top
+            },
+        )
     } else {
-        (if fold && n.edge == -1 { edge_x - w + EXPOSED_STRIP } else { edge_x }, along_edge)
+        (
+            if fold && n.edge == -1 {
+                edge_x - w + EXPOSED_STRIP
+            } else {
+                edge_x
+            },
+            along_edge,
+        )
     };
     Placement {
         bounds: [x, y, w, height],
@@ -850,13 +1308,23 @@ pub fn animations_enabled() -> bool {
 impl Placement {
     pub fn apply(&self, n: &Note, h: isize, fold: bool, start: [i32; 4], progress: f32) {
         let done = progress >= 1.0;
-        let [x, y, w, height] = if done {
-            self.bounds
+        let [target_x, target_y, w, height] = self.bounds;
+        let eased = if done {
+            1.
         } else {
-            std::array::from_fn(|i| {
-                start[i] + ((self.bounds[i] - start[i]) as f32 * progress).round() as i32
-            })
+            crate::design::dock_easing(progress)
         };
+        let overshoot = (eased - 1.).max(0.);
+        let position = |from: i32, to: i32| {
+            let distance = (to - from) as f32;
+            // Bound the rebound independently of the note's travel distance.
+            let rebound = crate::design::DOCK_REBOUND_DISTANCE;
+            let outward = if fold { -distance } else { distance };
+            let offset = distance * eased.min(1.) + outward.clamp(-rebound, rebound) * overshoot;
+            from + offset.round() as i32
+        };
+        let x = position(start[0], target_x);
+        let y = position(start[1], target_y);
         unsafe {
             if IsWindow(h as _) == 0 {
                 return;
@@ -883,29 +1351,58 @@ impl Placement {
             if !matches!(subclass_mode, DOCKED_LEFT | DOCKED_RIGHT | DOCKED_TOP) {
                 stop_dock_pointer_watch(h as _);
             }
-            let left = (self.work_area.left - x).clamp(0, w);
-            let right = (self.work_area.right - x).clamp(left, w);
-            let top = (self.work_area.top - y).clamp(0, height);
-            let bottom = (self.work_area.bottom - y).clamp(top, height);
-            let clip = if fold || !done { [left, top, right, bottom] } else { [0, 0, w, height] };
-            // Clip only the portion outside the display. GPUI paints the
-            // rounded silhouette with alpha rather than a hard GDI region.
-            clip_to_screen_edge(h as _, w, height, clip);
+            let collapse = if fold {
+                eased.min(1.)
+            } else {
+                (1. - eased).max(0.)
+            };
+            let (inset, clip_height) = if n.edge == TOP_EDGE {
+                (
+                    (((w - FOLDED_WIDTH.min(w)) as f32 * collapse) / 2.).round() as i32,
+                    height,
+                )
+            } else {
+                (
+                    0,
+                    height
+                        - ((height - FOLDED_HEIGHT.min(height)) as f32 * collapse).round() as i32,
+                )
+            };
+            let left = (self.work_area.left - x).clamp(inset, w - inset);
+            let right = (self.work_area.right - x).clamp(left, w - inset);
+            let top = (self.work_area.top - y).clamp(0, clip_height);
+            let bottom = (self.work_area.bottom - y).clamp(top, clip_height);
+            // Reveal more of the silhouette on rebound, within the fixed
+            // client and the current monitor's work area.
+            let edge_rebound =
+                (overshoot * crate::design::DOCK_EDGE_REBOUND_DISTANCE).round() as i32;
+            let clip = if fold || !done {
+                [
+                    (left - edge_rebound).max((self.work_area.left - x).clamp(0, w)),
+                    (top - edge_rebound).max((self.work_area.top - y).clamp(0, height)),
+                    (right + edge_rebound).min((self.work_area.right - x).clamp(0, w)),
+                    (bottom + edge_rebound).min((self.work_area.bottom - y).clamp(0, height)),
+                ]
+            } else {
+                [0, 0, w, height]
+            };
+            // Resize the visible region while keeping GPUI's layout size fixed.
+            clip_to_screen_edge(h as _, w, height, clip, collapse);
             let temporary_top = TRAY_REVEALED.with_borrow(|notes| notes.contains(&h));
             let top = if fold || n.pin || temporary_top || !done {
                 HWND_TOPMOST
             } else {
                 HWND_NOTOPMOST
             };
-            SetWindowPos(
-                h as _,
-                top,
-                x,
-                y,
-                w,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-            );
+            let [_, _, current_width, current_height] = rect(h);
+            let flags = SWP_NOACTIVATE
+                | SWP_SHOWWINDOW
+                | if (current_width, current_height) == (w, height) {
+                    SWP_NOSIZE
+                } else {
+                    0
+                };
+            SetWindowPos(h as _, top, x, y, w, height, flags);
             if done && !fold && !n.pin && !temporary_top {
                 SetWindowPos(
                     h as _,
@@ -921,7 +1418,6 @@ impl Placement {
                 track_pointer_leave(h as _, false);
                 watch_dock_pointer(h as _);
             }
-            RedrawWindow(h as _, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
         }
     }
 }
@@ -935,8 +1431,19 @@ pub fn set_tray_reveal(h: isize, revealed: bool, stays_topmost: bool) {
         }
     });
     unsafe {
-        SetWindowPos(h as _, if revealed || stays_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
-            0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        SetWindowPos(
+            h as _,
+            if revealed || stays_topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
     }
 }
 pub fn resize(h: isize) {
@@ -949,7 +1456,12 @@ pub fn resize(h: isize) {
 pub fn scroll_editor(h: isize, position: gpui::Point<gpui::Pixels>, lines: f32) {
     unsafe {
         let mut lines_per_notch = 0u32;
-        if SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&mut lines_per_notch as *mut u32).cast(), 0) == 0
+        if SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            (&mut lines_per_notch as *mut u32).cast(),
+            0,
+        ) == 0
             || lines_per_notch == 0
         {
             return;
@@ -963,9 +1475,15 @@ pub fn scroll_editor(h: isize, position: gpui::Point<gpui::Pixels>, lines: f32) 
             return;
         }
         let delta = (lines * WHEEL_DELTA as f32 / lines_per_notch as f32)
-            .round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            .round()
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
         let packed = (point.x as u16 as u32) | ((point.y as u16 as u32) << 16);
-        PostMessageW(h as _, WM_MOUSEWHEEL, (delta as u16 as usize) << 16, packed as isize);
+        PostMessageW(
+            h as _,
+            WM_MOUSEWHEEL,
+            (delta as u16 as usize) << 16,
+            packed as isize,
+        );
     }
 }
 // The OS closes the mutex handle on process exit. Retain it for the lifetime

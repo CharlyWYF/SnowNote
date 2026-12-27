@@ -18,7 +18,7 @@ pub fn sync_editor_colors(paper: PaperColor, cx: &mut App) {
 
     let accent: Hsla = rgb(paper.accent_color(cx.global::<Accent>().rgb())).into();
     let foreground: Hsla = rgb(paper.foreground()).into();
-    let muted: Hsla = rgb(paper.muted()).into();
+    let muted = crate::design::placeholder_color(paper);
     let current = Theme::global(cx);
     let syntax = &current.highlight_theme.style.syntax;
     if current.foreground == foreground
@@ -36,6 +36,7 @@ pub fn sync_editor_colors(paper: PaperColor, cx: &mut App) {
     let token: ThemeStyle = serde_json::from_value(serde_json::json!({ "color": accent }))
         .expect("valid GPUI syntax color");
     let editor = Theme::global_mut(cx);
+    crate::design::Surface::for_paper(paper).apply(editor);
     // Root draws this behind the paper. Keep the backing transparent when
     // switching editor themes so it cannot fill the paper's rounded corners.
     editor.background = transparent_black();

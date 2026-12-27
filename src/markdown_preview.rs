@@ -14,6 +14,7 @@ use std::{
 };
 
 type TaskClick = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
+type ImageClick = Rc<dyn Fn(&Path, Option<Point<Pixels>>, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TextPoint(usize, usize);
@@ -37,12 +38,22 @@ impl ReadingSelection {
         let texts = self.texts.borrow();
         let (index, text) = texts.iter().enumerate().min_by_key(|(_, text)| {
             let bounds = text.layout.bounds();
-            let dx = (bounds.left() - position.x).max(position.x - bounds.right()).max(px(0.));
-            let dy = (bounds.top() - position.y).max(position.y - bounds.bottom()).max(px(0.));
+            let dx = (bounds.left() - position.x)
+                .max(position.x - bounds.right())
+                .max(px(0.));
+            let dy = (bounds.top() - position.y)
+                .max(position.y - bounds.bottom())
+                .max(px(0.));
             dx + dy
         })?;
-        let offset = text.layout.index_for_position(position).unwrap_or_else(|index| index);
-        Some(TextPoint(index, text.text.floor_char_boundary(offset.min(text.text.len()))))
+        let offset = text
+            .layout
+            .index_for_position(position)
+            .unwrap_or_else(|index| index);
+        Some(TextPoint(
+            index,
+            text.text.floor_char_boundary(offset.min(text.text.len())),
+        ))
     }
 
     pub fn begin(&mut self, position: Point<Pixels>) {
@@ -72,7 +83,9 @@ impl ReadingSelection {
     pub fn select_all(&mut self) {
         let texts = self.texts.borrow();
         self.anchor = texts.first().map(|_| TextPoint(0, 0));
-        self.end = texts.last().map(|text| TextPoint(texts.len() - 1, text.text.len()));
+        self.end = texts
+            .last()
+            .map(|text| TextPoint(texts.len() - 1, text.text.len()));
     }
 
     fn selected_in(&self, index: usize, len: usize) -> Option<Range<usize>> {
@@ -80,7 +93,11 @@ impl ReadingSelection {
         if !(start.0..=end.0).contains(&index) {
             return None;
         }
-        let from = if start.0 == index { start.1.min(len) } else { 0 };
+        let from = if start.0 == index {
+            start.1.min(len)
+        } else {
+            0
+        };
         let to = if end.0 == index { end.1.min(len) } else { len };
         Some(from..to)
     }
@@ -88,35 +105,67 @@ impl ReadingSelection {
     pub fn copied_text(&self) -> Option<String> {
         self.range()?;
         let texts = self.texts.borrow();
-        Some(texts.iter().enumerate().filter_map(|(index, text)| {
-            text.text.get(self.selected_in(index, text.text.len())?)
-        }).collect::<Vec<_>>().join("\n"))
+        Some(
+            texts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, text)| {
+                    text.text.get(self.selected_in(index, text.text.len())?)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     }
 
     pub fn source_at(&self, position: Point<Pixels>) -> Option<usize> {
         let TextPoint(index, offset) = self.hit(position)?;
         let texts = self.texts.borrow();
         let text = texts.get(index)?;
-        Some(text.spans.iter().find_map(|(rendered, source)| {
-            (rendered.start <= offset && offset <= rendered.end).then(|| {
-                source.start + (offset - rendered.start).min(source.len())
-            })
-        }).unwrap_or(text.source.start + offset.min(text.source.len())))
+        Some(
+            text.spans
+                .iter()
+                .find_map(|(rendered, source)| {
+                    (rendered.start <= offset && offset <= rendered.end)
+                        .then(|| source.start + (offset - rendered.start).min(source.len()))
+                })
+                .unwrap_or(text.source.start + offset.min(text.source.len())),
+        )
     }
 
     pub fn y_for_source(&self, offset: usize) -> Option<Pixels> {
         let texts = self.texts.borrow();
         let text = texts.iter().min_by_key(|text| {
-            let distance = text.source.start.saturating_sub(offset)
+            let distance = text
+                .source
+                .start
+                .saturating_sub(offset)
                 .max(offset.saturating_sub(text.source.end));
-            (distance, !(text.source.start..text.source.end).contains(&offset))
+            (
+                distance,
+                !(text.source.start..text.source.end).contains(&offset),
+            )
         })?;
-        let index = text.spans.iter().min_by_key(|(_, source)| {
-            source.start.saturating_sub(offset).max(offset.saturating_sub(source.end))
-        }).map_or_else(
-            || if offset >= text.source.end { text.text.len() } else { 0 },
-            |(rendered, source)| rendered.start + offset.saturating_sub(source.start).min(rendered.len()),
-        );
+        let index = text
+            .spans
+            .iter()
+            .min_by_key(|(_, source)| {
+                source
+                    .start
+                    .saturating_sub(offset)
+                    .max(offset.saturating_sub(source.end))
+            })
+            .map_or_else(
+                || {
+                    if offset >= text.source.end {
+                        text.text.len()
+                    } else {
+                        0
+                    }
+                },
+                |(rendered, source)| {
+                    rendered.start + offset.saturating_sub(source.start).min(rendered.len())
+                },
+            );
         let index = text.text.floor_char_boundary(index);
         let bounds = text.layout.bounds();
         let last_line = (bounds.bottom() - text.layout.line_height()).max(bounds.top());
@@ -131,6 +180,7 @@ pub struct Preview {
     source: SharedString,
     tree: Option<Node>,
     definitions: HashMap<String, String>,
+    image_ratios: RefCell<HashMap<PathBuf, Option<f32>>>,
 }
 
 impl Preview {
@@ -144,7 +194,22 @@ impl Preview {
             source,
             tree,
             definitions,
+            image_ratios: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn image_ratio(&self, path: &Path) -> Option<f32> {
+        let mut ratios = self.image_ratios.borrow_mut();
+        if let Some(ratio) = ratios.get(path) {
+            return *ratio;
+        }
+        let ratio = image::image_dimensions(path)
+            .ok()
+            .and_then(|(width, height)| {
+                (width > 0 && height > 0).then(|| width as f32 / height as f32)
+            });
+        ratios.insert(path.to_owned(), ratio);
+        ratio
     }
 
     pub fn render(
@@ -153,6 +218,7 @@ impl Preview {
         paper: PaperColor,
         accent: Hsla,
         task_click: TaskClick,
+        image_click: ImageClick,
         reading: &ReadingSelection,
     ) -> Div {
         reading.texts.borrow_mut().clear();
@@ -162,6 +228,7 @@ impl Preview {
             paper,
             accent,
             task_click,
+            image_click,
             reading,
         };
         div()
@@ -172,9 +239,15 @@ impl Preview {
             .min_w_0()
             .whitespace_normal()
             .child(self.tree.as_ref().map_or_else(
-                || renderer.readable(0..self.source.len(), Inline {
-                    text: self.source.to_string(), ..Default::default()
-                }),
+                || {
+                    renderer.readable(
+                        0..self.source.len(),
+                        Inline {
+                            text: self.source.to_string(),
+                            ..Default::default()
+                        },
+                    )
+                },
                 |tree| renderer.block(tree),
             ))
     }
@@ -199,6 +272,7 @@ struct Renderer<'a> {
     paper: PaperColor,
     accent: Hsla,
     task_click: TaskClick,
+    image_click: ImageClick,
     reading: &'a ReadingSelection,
 }
 
@@ -253,12 +327,48 @@ impl Renderer<'_> {
                 if paragraph.children.len() == 1 {
                     if let Some((url, alt)) = self.image_parts(&paragraph.children[0]) {
                         if let Some(path) = local_image(self.path, url) {
-                            return div()
-                                .h(px(164.))
+                            let open = self.image_click.clone();
+                            let menu = self.image_click.clone();
+                            let open_path = path.clone();
+                            let menu_path = path.clone();
+                            let offset =
+                                node.position().map_or(0, |position| position.start.offset);
+                            let max_height = 164.;
+                            let mut frame = div()
+                                .id(("preview-image", offset))
+                                .relative()
+                                .w_full()
+                                .max_h(px(max_height))
+                                .mx_auto()
                                 .min_w_0()
+                                .flex_shrink_0()
                                 .overflow_hidden()
                                 .rounded_md()
-                                .child(img(path).size_full().object_fit(ObjectFit::Contain))
+                                .cursor_pointer();
+                            if let Some(ratio) = self.preview.image_ratio(&path) {
+                                frame = frame.max_w(px(max_height * ratio));
+                                frame.style().aspect_ratio = Some(ratio);
+                            } else {
+                                frame = frame.h(px(max_height));
+                            }
+                            return frame
+                                .child(
+                                    img(path)
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .on_click(move |event, window, cx| {
+                                    if event.standard_click() {
+                                        cx.stop_propagation();
+                                        open(&open_path, None, window, cx);
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                    cx.stop_propagation();
+                                    menu(&menu_path, Some(event.position), window, cx);
+                                })
                                 .into_any_element();
                         }
                         if !web_link(url) && alt.is_empty() {
@@ -475,30 +585,52 @@ impl Renderer<'_> {
     }
 
     fn source_range(node: &Node) -> Range<usize> {
-        node.position().map_or(0..0, |pos| pos.start.offset..pos.end.offset)
+        node.position()
+            .map_or(0..0, |pos| pos.start.offset..pos.end.offset)
     }
 
     fn literal(&self, node: &Node, value: &str) -> AnyElement {
         let source = Self::source_range(node);
-        let start = self.preview.source.get(source.clone())
-            .and_then(|raw| raw.find(value)).map_or(source.start, |index| source.start + index);
-        self.readable(source, Inline {
-            text: value.to_owned(),
-            spans: vec![(0..value.len(), start..start + value.len())],
-            ..Default::default()
-        })
+        let start = self
+            .preview
+            .source
+            .get(source.clone())
+            .and_then(|raw| raw.find(value))
+            .map_or(source.start, |index| source.start + index);
+        self.readable(
+            source,
+            Inline {
+                text: value.to_owned(),
+                spans: vec![(0..value.len(), start..start + value.len())],
+                ..Default::default()
+            },
+        )
     }
 
     fn readable(&self, source: Range<usize>, inline: Inline) -> AnyElement {
         let mut texts = self.reading.texts.borrow_mut();
         let text: SharedString = inline.text.into();
-        let selection = self.reading.selected_in(texts.len(), text.len()).map(|range| {
-            (text.floor_char_boundary(range.start)..text.floor_char_boundary(range.end),
-                HighlightStyle { background_color: Some(rgba(0x579dff64).into()), ..Default::default() })
-        });
-        let styled = StyledText::new(text.clone()).with_highlights(combine_highlights(inline.styles, selection));
+        let selection = self
+            .reading
+            .selected_in(texts.len(), text.len())
+            .map(|range| {
+                (
+                    text.floor_char_boundary(range.start)..text.floor_char_boundary(range.end),
+                    HighlightStyle {
+                        background_color: Some(rgba(0x579dff64).into()),
+                        ..Default::default()
+                    },
+                )
+            });
+        let styled = StyledText::new(text.clone())
+            .with_highlights(combine_highlights(inline.styles, selection));
         let offset = source.start;
-        texts.push(ReadingText { text, layout: styled.layout().clone(), source, spans: inline.spans });
+        texts.push(ReadingText {
+            text,
+            layout: styled.layout().clone(),
+            source,
+            spans: inline.spans,
+        });
         if inline.links.is_empty() {
             return styled.into_any_element();
         }
@@ -588,7 +720,10 @@ impl Renderer<'_> {
             if out.text.len() > start {
                 let range = Self::source_range(node);
                 let rendered = start..out.text.len();
-                let mapped = self.preview.source.get(range.clone())
+                let mapped = self
+                    .preview
+                    .source
+                    .get(range.clone())
                     .and_then(|raw| raw.find(&out.text[rendered.clone()]))
                     .map_or(range, |index| {
                         let start = Self::source_range(node).start + index;

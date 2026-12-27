@@ -65,6 +65,7 @@ impl AssetSource for ToolbarIcons {
             "md-quote" => Some(include_bytes!("../assets/kubai/markdown/quote.svg")),
             "md-code" => Some(include_bytes!("../assets/kubai/markdown/code.svg")),
             "md-rule" => Some(include_bytes!("../assets/kubai/markdown/rule.svg")),
+            "md-image" => Some(include_bytes!("../assets/md-image.svg")),
             "md-checked" => Some(include_bytes!("../assets/kubai/markdown/checkbox.svg")),
             "md-unchecked" => Some(include_bytes!(
                 "../assets/kubai/markdown/checkbox-empty.svg"
