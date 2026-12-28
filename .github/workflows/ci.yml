@@ -21,3 +21,14 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets
       - run: cargo +stable test --locked --all-targets
       - run: cargo +stable build --locked --bin SnowNote
+        if: runner.os != 'Windows' || github.event_name != 'push'
+      - name: Build Windows test executable
+        if: runner.os == 'Windows' && github.event_name == 'push'
+        run: cargo +stable build --release --locked --bin SnowNote
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && github.event_name == 'push'
+        with:
+          name: SnowNote-Windows-x64-${{ github.sha }}
+          path: target/release/SnowNote.exe
+          if-no-files-found: error
+          retention-days: 14
