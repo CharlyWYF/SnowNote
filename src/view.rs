@@ -170,7 +170,7 @@ impl Panel {
         cx.observe_window_activation(w, |panel, w, cx| {
             if w.is_window_active() {
                 crate::theme::sync(panel.note.paper, cx);
-                if !panel.folded {
+                if !panel.folded && !platform::pointer_is_outside(panel.win) {
                     panel.reveal_toolbar(cx);
                 }
                 if !panel.folded
@@ -535,7 +535,15 @@ impl Render for Panel {
             );
 
         let link_strip = self.link_input.as_ref().map(|_| self.link_strip(w, cx));
-        let toolbar = self.editor_toolbar(w, cx);
+        let show_toolbar = !self.folded
+            && w.is_window_active()
+            && self.editor.read(cx).focus_handle().is_focused(w)
+            && self.rename_input.is_none()
+            && self.link_input.is_none()
+            && !self.color_picker_open
+            && self.text_menu.is_none()
+            && self.alpha > 0.;
+        let toolbar = show_toolbar.then(|| self.editor_toolbar(w, cx).opacity(self.alpha));
 
         let content = div()
             .id("paper")
@@ -569,7 +577,12 @@ impl Render for Panel {
             }))
             .child(editor_area)
             .children(link_strip)
-            .child(toolbar)
+            .child(
+                div()
+                    .h(px(design::TOOLBAR_BUTTON + 2.))
+                    .flex_shrink_0()
+                    .children(toolbar),
+            )
             .child(
                 div()
                     .h(px(3.))
