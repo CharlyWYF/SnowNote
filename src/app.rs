@@ -2,7 +2,7 @@
 mod smoke;
 #[cfg(windows)]
 use crate::tray_menu::{self, TrayMenu};
-use crate::{attachments, icons, markdown, platform, storage, view};
+use crate::{attachments, icons, platform, storage, theme, view};
 use gpui::*;
 use gpui_component::{Root, Theme, ThemeMode};
 #[cfg(windows)]
@@ -357,7 +357,6 @@ impl AppState {
                                     .into_iter()
                                     .map(attachments::ImageInput::File)
                                     .collect(),
-                                None,
                                 window,
                                 cx,
                             );
@@ -446,21 +445,42 @@ impl AppState {
             Command::Picked(Some(id), Some(path)) => {
                 self.picking = false;
                 let Some(l) = self.live.get(&id) else { return };
-                if self
+                let open_conflict = self.book.notes.iter().any(|n| {
+                    n.id != id
+                        && !n.pending_file
+                        && self.live.contains_key(&n.id)
+                        && storage::same_file(&n.path, &path)
+                });
+                if open_conflict {
+                    error("该文件正在另一张便签中打开，请先关闭那张便签再另存");
+                    return;
+                }
+                // A closed note may still point at this path from an earlier
+                // save. The user chose to overwrite that file with this note,
+                // so retire the stale association once the save has actually
+                // succeeded. Never mutate the index first: a failed Save As
+                // must leave the old associations intact.
+                let retired: Vec<u64> = self
                     .book
                     .notes
                     .iter()
-                    .any(|n| n.id != id && !n.pending_file && n.path == path)
-                {
-                    error("该路径已关联其他便签");
-                    return;
-                }
+                    .filter(|n| {
+                        n.id != id
+                            && !n.pending_file
+                            && !self.live.contains_key(&n.id)
+                            && storage::same_file(&n.path, &path)
+                    })
+                    .map(|n| n.id)
+                    .collect();
                 let saved = l.view.update(cx, |v, cx| v.export_to(path, cx));
                 if let Err(e) = saved {
                     error(format!("另存为失败。\n{e}"));
                     return;
                 }
-                self.sync(id, cx)
+                self.sync(id, cx);
+                self.book
+                    .notes
+                    .retain(|n| n.id == id || !retired.contains(&n.id));
             }
             Command::Menu => (),
             #[cfg(windows)]
@@ -510,10 +530,8 @@ impl AppState {
                 let paper = self
                     .live
                     .values()
-                    .find_map(|live| {
-                        let panel = live.view.read(cx);
-                        panel.editing.then_some(panel.note.paper)
-                    })
+                    .next()
+                    .map(|live| live.view.read(cx).note.paper)
                     .unwrap_or_else(|| {
                         if Theme::global(cx).is_dark() {
                             PaperColor::Charcoal
@@ -521,7 +539,10 @@ impl AppState {
                             PaperColor::White
                         }
                     });
-                markdown::sync_editor_colors(paper, cx);
+                theme::sync(paper, cx);
+                for live in self.live.values() {
+                    live.view.update(cx, |panel, cx| panel.refresh_theme(cx));
+                }
                 cx.refresh_windows();
             }
             Command::Hover(id) => {
@@ -691,7 +712,6 @@ pub(crate) fn run() {
             Theme::global_mut(cx).background = transparent_black();
             Theme::global_mut(cx).foreground = rgb(PaperColor::FOREGROUND).into();
             Theme::global_mut(cx).muted_foreground = rgb(PaperColor::MUTED_FOREGROUND).into();
-            markdown::init();
             #[cfg(windows)]
             if let Err(e) = cx.open_window(
                 WindowOptions {
@@ -720,7 +740,7 @@ pub(crate) fn run() {
                 }
             };
             cx.set_global(book.accent);
-            markdown::sync_editor_colors(PaperColor::Charcoal, cx);
+            theme::sync(PaperColor::Charcoal, cx);
             let (tx, rx) = async_channel::unbounded();
             let Some(tray) = platform::tray(tx) else {
                 error("系统托盘初始化失败");

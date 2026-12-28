@@ -1,4 +1,4 @@
-use markdown::{ParseOptions, mdast::Node, to_mdast};
+use crate::richtext::Document;
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+pub use crate::richtext::IMAGE_EXTENSIONS;
 const DIRECTORY: &str = "SnowNote-images";
 
 pub enum ImageInput {
@@ -40,7 +40,8 @@ fn note_directory(note: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-pub fn insert(note: &Path, images: Vec<ImageInput>) -> io::Result<String> {
+/// Store the images next to the note and return their relative source paths.
+pub fn insert(note: &Path, images: Vec<ImageInput>) -> io::Result<Vec<String>> {
     let folder = note_directory(note).join(DIRECTORY);
     fs::create_dir_all(&folder)?;
     let mut staged = Vec::new();
@@ -63,7 +64,7 @@ pub fn insert(note: &Path, images: Vec<ImageInput>) -> io::Result<String> {
         staged.push(file);
     }
 
-    let links = staged
+    let sources = staged
         .iter()
         .map(|file| {
             let name = file
@@ -71,13 +72,13 @@ pub fn insert(note: &Path, images: Vec<ImageInput>) -> io::Result<String> {
                 .file_name()
                 .expect("attachment filename")
                 .to_string_lossy();
-            format!("![图片]({DIRECTORY}/{name})")
+            format!("{DIRECTORY}/{name}")
         })
         .collect::<Vec<_>>();
     for file in staged {
         file.keep()?;
     }
-    Ok(links.join("\n\n"))
+    Ok(sources)
 }
 
 pub fn copy_for_export(source: &Path, destination: &Path, text: &str) -> io::Result<()> {
@@ -88,36 +89,25 @@ pub fn copy_for_export(source: &Path, destination: &Path, text: &str) -> io::Res
     {
         return Ok(());
     }
-    let Ok(tree) = to_mdast(text, &ParseOptions::gfm()) else {
-        return Ok(());
-    };
-    fn collect<'a>(node: &'a Node, paths: &mut HashSet<&'a str>) {
-        if let Node::Image(image) = node
-            && let Some(name) = image
-                .url
-                .strip_prefix(DIRECTORY)
-                .and_then(|rest| rest.strip_prefix('/'))
+    let mut paths = HashSet::new();
+    for (_, _, url) in Document::parse(text).image_blocks() {
+        if let Some(name) = url
+            .strip_prefix(DIRECTORY)
+            .and_then(|rest| rest.strip_prefix('/'))
             && name.starts_with("image-")
             && !name.contains(['/', '\\'])
         {
-            paths.insert(&image.url);
-        }
-        if let Some(children) = node.children() {
-            for child in children {
-                collect(child, paths);
-            }
+            paths.insert(url.to_owned());
         }
     }
-    let mut paths = HashSet::new();
-    collect(&tree, &mut paths);
     if paths.is_empty() {
         return Ok(());
     }
     let target_folder = to.join(DIRECTORY);
     fs::create_dir_all(&target_folder)?;
     for path in paths {
-        let source = from.join(path);
-        let target = to.join(path);
+        let source = from.join(&path);
+        let target = to.join(&path);
         if target.exists() {
             if !same_contents(&source, &target)? {
                 return Err(io::Error::other(format!(
@@ -168,16 +158,11 @@ mod tests {
         PngEncoder::new(&mut png)
             .write_image(&[255, 255, 255, 255], 1, 1, ExtendedColorType::Rgba8)
             .map_err(io::Error::other)?;
-        let markdown = insert(&original, vec![ImageInput::Bytes(png.clone())])?;
-        copy_for_export(&original, &exported, &markdown)?;
-        copy_for_export(&original, &exported, &markdown)?;
-        let relative = markdown
-            .split_once('(')
-            .unwrap()
-            .1
-            .strip_suffix(')')
-            .unwrap();
-        assert_eq!(fs::read(to.path().join(relative))?, png);
+        let sources = insert(&original, vec![ImageInput::Bytes(png.clone())])?;
+        let text = format!("![图片]({})\n", sources[0]);
+        copy_for_export(&original, &exported, &text)?;
+        copy_for_export(&original, &exported, &text)?;
+        assert_eq!(fs::read(to.path().join(&sources[0]))?, png);
         Ok(())
     }
 }

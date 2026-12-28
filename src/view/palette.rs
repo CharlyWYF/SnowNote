@@ -1,4 +1,5 @@
 use super::*;
+use std::{cell::Cell, rc::Rc};
 impl Panel {
     pub(super) fn paper_color_picker(&self, cx: &Context<Self>) -> impl IntoElement {
         let selected = self.note.paper;
@@ -81,12 +82,10 @@ impl Panel {
                                     if panel
                                         .update(cx, |panel, cx| {
                                             panel.note.paper = color;
-                                            if panel.editing {
-                                                panel.sync_editor_colors(cx);
-                                                panel.input.update(cx, |input, cx| {
-                                                    input.focus(window, cx)
-                                                });
-                                            }
+                                            crate::theme::sync(color, cx);
+                                            panel.editor.update(cx, |editor, cx| {
+                                                editor.set_paper(color, cx)
+                                            });
                                             cx.notify();
                                         })
                                         .is_ok()

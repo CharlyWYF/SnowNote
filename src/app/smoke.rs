@@ -4,6 +4,8 @@ use std::{cell::RefCell, rc::Rc};
 
 const FIRST: &str = "# 雪花 ❄️\n\n**Markdown**\n- [ ] 测试";
 const SECOND: &str = "第二张便签\n独立内容";
+const FIRST_SAVED: &str = "# 雪花 ❄️\n\n**Markdown**\n\n- [ ] 测试\n";
+const SECOND_SAVED: &str = "第二张便签\n\n独立内容\n";
 
 pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
     cx.spawn(async move |cx| {
@@ -28,7 +30,7 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
         Timer::after(Duration::from_millis(1000)).await;
         let saved = Book::load().unwrap();
         assert_eq!(saved.notes.len(), 2);
-        for (n, text) in saved.notes.iter().zip([FIRST, SECOND]) {
+        for (n, text) in saved.notes.iter().zip([FIRST_SAVED, SECOND_SAVED]) {
             assert!(n.visible && !n.pending_file);
             assert!(n.path.starts_with(storage::home()));
             assert_eq!(std::fs::read_to_string(&n.path).unwrap(), text);
@@ -48,22 +50,20 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
         Timer::after(Duration::from_millis(450)).await;
         cx.update(|cx| {
             let state = state.borrow();
-            assert!(state.live[&1].view.read(cx).smoke_preview(FIRST, cx));
-            assert!(state.live[&2].view.read(cx).smoke_preview(SECOND, cx));
+            assert_eq!(state.live[&1].view.read(cx).smoke_text(cx), FIRST_SAVED);
+            assert_eq!(state.live[&2].view.read(cx).smoke_text(cx), SECOND_SAVED);
         })
         .unwrap();
-        println!("Markdown previews rendered after blur");
+        println!("WYSIWYG documents survived blur and saved equal normalized text");
         send(Command::Close(2));
         Timer::after(Duration::from_millis(250)).await;
         assert!(!Book::load().unwrap().notes[1].visible);
         send(Command::Restore(2));
         Timer::after(Duration::from_millis(350)).await;
         cx.update(|cx| {
-            assert!(
-                state.borrow().live[&2]
-                    .view
-                    .read(cx)
-                    .smoke_preview(SECOND, cx)
+            assert_eq!(
+                state.borrow().live[&2].view.read(cx).smoke_text(cx),
+                SECOND_SAVED
             );
         })
         .unwrap();
@@ -128,6 +128,42 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
             }
         }
         println!("All three edges matched GPUI viewport sizes");
+        let typed = "# 标题\n\n- 项目\n\n- 第二项\n\n**加粗**\n";
+        cx.update(|cx| {
+            let state = state.borrow();
+            let live = &state.live[&1];
+            live.window
+                .update(cx, |_, w, cx| {
+                    live.view.update(cx, |panel, cx| {
+                        panel.smoke_edit("", w, cx);
+                        panel.smoke_type("# 标题", w, cx);
+                        panel.smoke_key("enter", false, false, w, cx);
+                        panel.smoke_type("- 项目", w, cx);
+                        panel.smoke_key("enter", false, false, w, cx);
+                        panel.smoke_type("第二项", w, cx);
+                        panel.smoke_key("enter", false, false, w, cx);
+                        panel.smoke_key("enter", false, false, w, cx);
+                        panel.smoke_type("加粗", w, cx);
+                        panel.smoke_key("left", true, false, w, cx);
+                        panel.smoke_key("left", true, false, w, cx);
+                        panel.smoke_key("b", false, true, w, cx);
+                        assert_eq!(panel.smoke_text(cx), typed);
+                        panel.smoke_key("z", false, true, w, cx);
+                        assert_eq!(
+                            panel.smoke_text(cx),
+                            "# 标题\n\n- 项目\n\n- 第二项\n\n加粗\n"
+                        );
+                        panel.smoke_key("z", true, true, w, cx);
+                        assert_eq!(panel.smoke_text(cx), typed);
+                    });
+                })
+                .unwrap();
+        })
+        .unwrap();
+        Timer::after(Duration::from_millis(1000)).await;
+        let book = Book::load().unwrap();
+        assert_eq!(std::fs::read_to_string(&book.notes[0].path).unwrap(), typed);
+        println!("Simulated typing, prefixes, list Enter, selection and bold autosaved");
         let export = storage::home().join("export/副本.txt");
         std::fs::create_dir(export.parent().unwrap()).unwrap();
         let image = storage::home().join("图片.png");
@@ -137,12 +173,13 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
         send(Command::Picked(Some(2), Some(export.clone())));
         Timer::after(Duration::from_millis(300)).await;
         let text = std::fs::read_to_string(&export).unwrap();
-        assert!(text.contains(SECOND) && text.contains("![图片]"));
+        assert!(text.contains("第二张便签") && text.contains("独立内容"));
+        assert!(text.contains("![图片]"));
         let relative = text.split_once("](").unwrap().1.split(')').next().unwrap();
         assert!(export.parent().unwrap().join(relative).is_file());
         assert_eq!(
             std::fs::read_to_string(&saved.notes[1].path).unwrap(),
-            SECOND
+            SECOND_SAVED
         );
         println!("Attachment insertion and export preserved the original file");
         cx.update(|cx| {
@@ -163,7 +200,7 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
         assert!(!book.notes[0].visible);
         assert_eq!(
             std::fs::read_to_string(&book.notes[0].path).unwrap(),
-            "退出前保存"
+            "退出前保存\n"
         );
         println!("Close flushed pending changes before the debounce interval");
         cx.update(|cx| {
@@ -188,7 +225,7 @@ pub(super) fn verify_quit() {
     assert!(book.notes[1].visible);
     assert_eq!(
         std::fs::read_to_string(&book.notes[1].path).unwrap(),
-        "最终修改"
+        "最终修改\n"
     );
     println!("Quit flushed pending edits and retained the open window");
     println!("SMOKE PASS");

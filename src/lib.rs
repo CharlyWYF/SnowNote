@@ -1,7 +1,8 @@
-//! Shared note data, file operations, Markdown editing and desktop geometry.
+//! Shared note data, file operations, the plain-text rich document model and
+//! desktop geometry.
 pub mod attachments;
 pub mod docking;
-pub mod formatting;
+pub mod richtext;
 pub mod storage;
 
 #[cfg(windows)]

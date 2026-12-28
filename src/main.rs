@@ -4,11 +4,10 @@ mod platform;
 
 mod app;
 use app::{APP_NAME, Command};
-use snownote::{attachments, storage};
+use snownote::{attachments, richtext, storage};
 mod design;
 mod icons;
-mod markdown;
-mod markdown_preview;
+mod theme;
 #[cfg(windows)]
 mod tray_menu;
 mod view;

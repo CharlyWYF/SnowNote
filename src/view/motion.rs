@@ -106,13 +106,8 @@ impl Panel {
             self.commit_rename(true, cx);
             self.folded = true;
             self.text_menu = None;
-            if self.editing {
-                self.reading_anchor = Some((
-                    self.input.read(cx).cursor(),
-                    self.reading_scroll.bounds().size.height / 3.,
-                ));
-                self.editing = false;
-            }
+            self.link_input = None;
+            self.link_error = None;
             self.layout(cx)
         }
     }

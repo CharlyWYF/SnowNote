@@ -64,6 +64,18 @@ fn reserved_filename(stem: &str) -> bool {
         })
 }
 
+/// Whether two paths name the same file, following symlinks and normalising
+/// `..` segments when both paths exist.
+pub fn same_file(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 pub fn first_line_stem(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default().trim();
     let without_hashes = line.trim_start_matches('#');
@@ -150,14 +162,35 @@ impl Note {
     }
 
     pub fn save_text(&mut self, text: &str, encoded: &[u8]) -> io::Result<()> {
+        let first_line = text.lines().next().unwrap_or_default().to_owned();
+        self.save_text_with_name(text, &first_line, encoded)
+    }
+
+    /// Save the note, using `name_hint` (the first plain-text block, with
+    /// formatting markers already removed) for automatic naming. Keeping the
+    /// hint separate means a note that starts with a list item or an image is
+    /// named after its visible text rather than after the file markers.
+    pub fn save_text_with_name(
+        &mut self,
+        text: &str,
+        name_hint: &str,
+        encoded: &[u8],
+    ) -> io::Result<()> {
         if self.pending_file && text.trim().is_empty() {
             return Ok(());
         }
 
-        let use_first_line = self.auto_name && !text.trim().is_empty();
+        // A note that contains only images still deserves a readable name.
+        let hint = if name_hint.trim().is_empty() {
+            "未命名便签"
+        } else {
+            name_hint
+        };
+        let use_first_line =
+            self.auto_name && (!name_hint.trim().is_empty() || !text.trim().is_empty());
         if self.pending_file || use_first_line {
             if use_first_line {
-                let stem = first_line_stem(text);
+                let stem = first_line_stem(hint);
                 if !self.pending_file {
                     write(&self.path, encoded)?;
                 }

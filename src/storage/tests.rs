@@ -86,6 +86,44 @@ fn portable_filenames() {
 }
 
 #[test]
+fn same_file_follows_canonical_paths() -> io::Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("note.txt");
+    fs::write(&file, "x")?;
+    fs::create_dir(dir.path().join("sub"))?;
+    let roundabout = dir.path().join("sub").join("..").join("note.txt");
+    assert!(same_file(&file, &file));
+    assert!(same_file(&file, &roundabout));
+    assert!(!same_file(&file, &dir.path().join("other.txt")));
+    Ok(())
+}
+
+#[test]
+fn auto_names_from_the_plain_text_hint_not_file_markers() -> io::Result<()> {
+    let dir = tempdir()?;
+    let mut book = Book::load_in(dir.path())?;
+    let id = book.create_in(None, dir.path())?;
+    let note = &mut book.notes[0];
+    let text = "- 项目\n\n- [ ] 任务\n";
+    note.save_text_with_name(text, "项目", text.as_bytes())?;
+    assert_eq!(note.id, id);
+    assert_eq!(note.path, dir.path().join("项目.txt"));
+    assert_eq!(fs::read_to_string(&note.path)?, text);
+
+    let second_id = book.create_in(None, dir.path())?;
+    let note = book
+        .notes
+        .iter_mut()
+        .find(|note| note.id == second_id)
+        .unwrap();
+    let image_only = "![图片](SnowNote-images/a.png)\n";
+    note.save_text_with_name(image_only, "", image_only.as_bytes())?;
+    assert_eq!(note.path, dir.path().join("未命名便签.txt"));
+    assert_eq!(fs::read_to_string(&note.path)?, image_only);
+    Ok(())
+}
+
+#[test]
 fn bom_and_line_endings_survive_edits() -> io::Result<()> {
     let dir = tempdir()?;
     let p = dir.path().join("便签.txt");

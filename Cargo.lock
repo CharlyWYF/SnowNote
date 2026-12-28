@@ -5391,7 +5391,6 @@ dependencies = [
  "gpui-component",
  "image",
  "libc",
- "markdown",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -5400,7 +5399,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tree-sitter-md",
  "windows-sys 0.59.0",
 ]
 
@@ -6162,16 +6160,6 @@ name = "tree-sitter-language"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
-
-[[package]]
-name = "tree-sitter-md"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e"
-dependencies = [
- "cc",
- "tree-sitter-language",
-]
 
 [[package]]
 name = "triomphe"

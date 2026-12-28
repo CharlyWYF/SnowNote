@@ -32,6 +32,10 @@ const ICONS: &[(&str, &str)] = &[
         "circle-x",
         include_str!("../assets/kubai/solid-tint/circle-x.frames"),
     ),
+    (
+        "circle-plus",
+        include_str!("../assets/kubai/solid-tint/circle-plus.frames"),
+    ),
 ];
 
 pub const LAST_HOVER_FRAME: usize = 17;
@@ -51,7 +55,7 @@ pub struct ToolbarIcons;
 impl AssetSource for ToolbarIcons {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let tray: Option<&'static [u8]> = match path {
-            "tray-new" => Some(include_bytes!("../assets/kubai/outline/badge-plus.svg")),
+            "tray-new" => Some(include_bytes!("../assets/kubai/outline/circle-plus.svg")),
             "tray-open" => Some(include_bytes!("../assets/kubai/outline/file-input.svg")),
             "tray-note" => Some(include_bytes!("../assets/kubai/outline/sticky-note.svg")),
             "tray-quit" => Some(include_bytes!("../assets/kubai/outline/log-out.svg")),
@@ -70,6 +74,7 @@ impl AssetSource for ToolbarIcons {
             "md-unchecked" => Some(include_bytes!(
                 "../assets/kubai/markdown/checkbox-empty.svg"
             )),
+            "link" => Some(include_bytes!("../assets/link.svg")),
             _ => None,
         };
         if let Some(bytes) = tray {

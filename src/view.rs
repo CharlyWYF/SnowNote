@@ -1,39 +1,48 @@
-mod editor;
+mod editor_body;
 mod files;
-mod formatting;
 mod motion;
 mod palette;
+mod rich;
+mod toolbar;
+
 use crate::{
     APP_NAME, Command,
     attachments::{self, ImageInput},
     design::{self, Surface},
     icons,
-    markdown::{self, FormatAction},
-    markdown_preview::{Preview, ReadingSelection},
     platform::{self, send},
+    richtext::Document,
     storage::{self, Accent, Format, Note, PaperColor},
 };
 use gpui::*;
 use gpui_component::{
     Theme,
-    input::{Copy, Cut, Input, InputEvent, InputState, Paste, Position, SelectAll},
+    input::{Input, InputEvent, InputState},
     menu::{PopupMenu, PopupMenuItem},
     popover::Popover,
+    scroll::{Scrollbar, ScrollbarShow},
 };
+use rich::{RichEditor, RichEditorEvent};
 use std::{
-    cell::Cell,
     io,
     path::PathBuf,
-    rc::Rc,
     time::{Duration, Instant},
 };
 
 pub const DEFAULT_NOTE_SIDE: f32 = 350.;
-const NOTE_PLACEHOLDER: &str = "❆试试把我拖到屏幕边缘吧❆";
+/// Reflowing every block on every intermediate resize frame makes dragging the
+/// window feel stalled. Keep the previous wrap width while the window is being
+/// resized and reflow once the size has been quiet for a moment.
+const WIDTH_SETTLE_MS: u64 = 90;
 
 struct RenameEditor {
     input: Entity<InputState>,
     original: String,
+}
+
+struct LinkEditor {
+    input: Entity<InputState>,
+    can_remove: bool,
 }
 
 struct TextMenu {
@@ -43,33 +52,20 @@ struct TextMenu {
 }
 
 pub fn title(text: &str) -> String {
-    text.lines()
-        .map(|s| s.trim().trim_start_matches('#').trim())
-        .find(|s| !s.is_empty())
-        .unwrap_or("")
-        .chars()
-        .take(26)
-        .collect()
+    Document::parse(text).title(26)
 }
+
 pub struct Panel {
     pub note: Note,
     pub win: platform::WindowRef,
     pub folded: bool,
     dock_surface: Option<Bounds<Pixels>>,
     dock_settled: bool,
-    pub editing: bool,
     pub dirty: bool,
     pub focus_after_layout: bool,
-    input: Entity<InputState>,
-    preview: Option<Preview>,
-    reading: ReadingSelection,
-    reading_focus: FocusHandle,
-    reading_scroll: ScrollHandle,
-    reading_anchor: Option<(usize, Pixels)>,
-    restoring_reading: bool,
-    #[cfg(windows)]
-    editor_entry: Option<Point<Pixels>>,
-    editor_scroll_anchor: Option<(Pixels, Pixels)>,
+    editor: Entity<RichEditor>,
+    link_input: Option<LinkEditor>,
+    link_error: Option<String>,
     text_menu: Option<TextMenu>,
     rename_input: Option<RenameEditor>,
     rename_error: Option<String>,
@@ -87,7 +83,12 @@ pub struct Panel {
     layout_generation: u64,
     save: Option<Task<()>>,
     since: Instant,
+    editor_layout_width: Option<Pixels>,
+    requested_editor_width: Option<Pixels>,
+    width_debounce_generation: u64,
+    _width_debounce_task: Option<Task<()>>,
 }
+
 impl Panel {
     pub fn new(
         mut note: Note,
@@ -114,8 +115,6 @@ impl Panel {
                 saved[3] = if saved[3] < 150 { side } else { saved[3] };
             }
         } else {
-            // A newly created hidden HWND can still report Windows' default
-            // rectangle. Store the intended bounds before the first layout.
             let [left, top, width, height] = platform::work_area(win);
             let d = ((id - 1) % 7) as i32 * 22;
             note.rect = Some([
@@ -125,58 +124,65 @@ impl Panel {
                 side,
             ]);
         }
-        let input = cx.new(|cx| {
-            InputState::new(w, cx)
-                .placeholder(NOTE_PLACEHOLDER)
-                .code_editor("snownote")
-                .line_number(false)
-                .searchable(false)
-                .soft_wrap(true)
-                .default_value(text)
-        });
-        cx.subscribe_in(&input, w, |v, input, evt: &InputEvent, window, cx| {
-            if matches!(evt, InputEvent::Change) {
-                v.preview = None;
-                if input.update(cx, |state, cx| {
-                    state.marked_text_range(window, cx).is_some()
-                }) {
-                    v.save = None;
-                    return;
+
+        // Components that still use GPUI Component (scrollbars, rename/link
+        // fields, menus) take their colours from the global theme.
+        crate::theme::sync(note.paper, cx);
+        let editor = cx.new(|cx| RichEditor::new(note.path.clone(), note.paper, &text, w, cx));
+        cx.subscribe_in(
+            &editor,
+            w,
+            |panel, _, event: &RichEditorEvent, window, cx| match event {
+                RichEditorEvent::Changed { composing } => {
+                    if *composing {
+                        panel.save = None;
+                        return;
+                    }
+                    if !panel.dirty {
+                        panel.since = Instant::now();
+                    }
+                    panel.dirty = true;
+                    cx.notify();
+                    let delay = Duration::from_millis(500)
+                        .min(Duration::from_secs(3).saturating_sub(panel.since.elapsed()));
+                    panel.save = Some(cx.spawn(async move |weak, cx| {
+                        Timer::after(delay).await;
+                        let _ = weak.update(cx, |panel, cx| {
+                            if panel.dirty && panel.flush(cx) {
+                                send(Command::Changed(panel.note.id));
+                            }
+                        });
+                    }));
                 }
-                if !v.dirty {
-                    v.since = Instant::now()
-                }
-                v.dirty = true;
-                cx.notify();
-                let delay = Duration::from_millis(500)
-                    .min(Duration::from_secs(3).saturating_sub(v.since.elapsed()));
-                v.save = Some(cx.spawn(async move |weak, cx| {
-                    Timer::after(delay).await;
-                    let _ = weak.update(cx, |v, cx| {
-                        if v.dirty && v.flush(cx) {
-                            send(Command::Changed(v.note.id))
-                        }
+                RichEditorEvent::LinkRequested => {
+                    let panel = cx.entity();
+                    window.defer(cx, move |window, cx| {
+                        panel.update(cx, |panel, cx| panel.open_link_dialog(window, cx));
                     });
-                }));
-            }
-        })
-        .detach();
-        cx.observe_window_activation(w, |v, w, cx| {
-            if w.is_window_active() {
-                if !v.folded {
-                    v.reveal_toolbar(cx);
                 }
-                if v.editing {
-                    v.sync_editor_colors(cx);
-                } else if !v.folded
-                    && v.rename_input.is_none()
-                    && !v.color_picker_open
-                    && v.text_menu.is_none()
+            },
+        )
+        .detach();
+        // Selection changes and images affect the toolbar and the layout owned
+        // by the panel, so redraw the panel whenever the editor changes.
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+
+        cx.observe_window_activation(w, |panel, w, cx| {
+            if w.is_window_active() {
+                crate::theme::sync(panel.note.paper, cx);
+                if !panel.folded {
+                    panel.reveal_toolbar(cx);
+                }
+                if !panel.folded
+                    && panel.rename_input.is_none()
+                    && panel.link_input.is_none()
+                    && !panel.color_picker_open
+                    && panel.text_menu.is_none()
                 {
-                    v.reading_focus.focus(w);
+                    panel.focus_editor(w, cx);
                 }
             } else {
-                v.blur(w, cx);
+                panel.blur(w, cx);
             }
         })
         .detach();
@@ -184,30 +190,23 @@ impl Panel {
             send(Command::Close(id));
             false
         });
+
         let folded = note.edge != 0 && (!restoring || cfg!(target_os = "macos"));
         Self {
             note,
             win,
-            input,
-            preview: None,
-            reading: ReadingSelection::default(),
-            reading_focus: cx.focus_handle(),
-            reading_scroll: ScrollHandle::new(),
-            reading_anchor: None,
-            restoring_reading: false,
-            #[cfg(windows)]
-            editor_entry: None,
-            editor_scroll_anchor: None,
+            editor,
+            folded,
+            dock_surface: None,
+            dock_settled: false,
+            dirty: false,
+            focus_after_layout: false,
+            link_input: None,
+            link_error: None,
             text_menu: None,
             rename_input: None,
             rename_error: None,
             format,
-            folded,
-            dock_surface: None,
-            dock_settled: false,
-            editing: false,
-            dirty: false,
-            focus_after_layout: false,
             hover: false,
             alpha: 0.,
             fade: None,
@@ -221,9 +220,52 @@ impl Panel {
             layout_generation: 0,
             save: None,
             since: Instant::now(),
+            editor_layout_width: None,
+            requested_editor_width: None,
+            width_debounce_generation: 0,
+            _width_debounce_task: None,
         }
     }
+
+    pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.focus_editor(window, cx));
+    }
+
+    pub(crate) fn refresh_theme(&mut self, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.refresh_style(cx));
+        cx.notify();
+    }
+
+    pub fn blur(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.folded {
+            return;
+        }
+        platform::hide_tooltip(self.win);
+        if platform::pointer_is_outside(self.win) {
+            self.fade_to(false, cx);
+        }
+        self.commit_rename(true, cx);
+        if self.color_picker_open || self.text_menu.is_some() {
+            self.color_picker_open = false;
+            self.text_menu = None;
+            cx.notify();
+        }
+        // The window is no longer key (or another control took focus): stop the
+        // caret timer while inactive. Activation/focus starts it again.
+        self.editor.update(cx, |editor, cx| editor.pause_blink(cx));
+    }
+
+    fn content_width(&self, window: &Window) -> Pixels {
+        #[cfg(target_os = "macos")]
+        if let (Some(_), Some([_, _, width, _])) = (self.dock_surface, self.note.rect) {
+            return px(width as f32);
+        }
+        window.viewport_size().width
+    }
 }
+
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let paper = self.note.paper;
@@ -261,7 +303,6 @@ impl Render for Panel {
         if self.folded && self.dock_settled && self.dock_surface.is_some() {
             return surface.into_any_element();
         }
-        let accent: Hsla = rgb(paper.accent_color(cx.global::<Accent>().rgb())).into();
         let title_field =
             if let Some(rename) = self.rename_input.as_ref().map(|editor| &editor.input) {
                 let family = gpui_component::Theme::global(cx).font_family.clone();
@@ -290,9 +331,10 @@ impl Render for Panel {
                     .px_1()
                     .flex()
                     .justify_center()
-                    .capture_key_down(cx.listener(|panel, event: &KeyDownEvent, _, cx| {
+                    .capture_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
                             panel.cancel_rename(cx);
+                            panel.focus_editor(window, cx);
                             cx.stop_propagation();
                         }
                     }))
@@ -361,7 +403,7 @@ impl Render for Panel {
             .h(px(34.))
             .flex_shrink_0()
             .px_1()
-            .child(self.button("new", "badge-plus", false, cx))
+            .child(self.button("new", "circle-plus", false, cx))
             .child(self.button("open", "file-input", false, cx))
             .child(self.button("save", "file-down", false, cx))
             .child(title_field);
@@ -379,198 +421,125 @@ impl Render for Panel {
                 cx,
             ))
             .child(self.button("close", "circle-x", false, cx));
-        let content = if self.editing {
-            #[cfg(windows)]
-            if let Some(position) = self.editor_entry.take() {
-                let panel = cx.weak_entity();
-                w.on_next_frame(move |w, cx| {
-                    let Ok(Some((caret, first, line_height, viewport))) =
-                        panel.update(cx, |v, cx| {
-                            if !v.editing || v.folded {
-                                return None;
-                            }
-                            let (caret, first, line_height) = v.editor_line_metrics(w, cx)?;
-                            Some((caret, first, line_height, v.reading_scroll.bounds()))
-                        })
-                    else {
-                        return;
-                    };
-                    let scroll = (caret - viewport.size.height * 0.32).max(px(0.));
-                    let position = point(position.x, position.y.min(viewport.bottom() - px(42.)));
-                    // Use the first laid-out row to estimate the current scroll.
-                    // One wheel message shifts the caret without changing the selection.
-                    let current = if first > px(0.) {
-                        first + line_height
-                    } else {
-                        first
-                    };
-                    platform::scroll_editor(
-                        platform::window_ref(w),
-                        position,
-                        (current - scroll) / line_height,
-                    );
-                    w.refresh();
-                    w.on_next_frame(move |w, cx| {
-                        let _ = panel.update(cx, |v, cx| {
-                            if v.editing
-                                && let Some((_, first, line_height)) = v.editor_line_metrics(w, cx)
+
+        let actual_editor_width = self.content_width(w);
+        let editor_width = match self.editor_layout_width {
+            Some(settled) if settled != actual_editor_width => {
+                if self.requested_editor_width != Some(actual_editor_width) {
+                    self.requested_editor_width = Some(actual_editor_width);
+                    self.width_debounce_generation = self.width_debounce_generation.wrapping_add(1);
+                    let generation = self.width_debounce_generation;
+                    self._width_debounce_task = Some(cx.spawn(async move |weak, cx| {
+                        Timer::after(Duration::from_millis(WIDTH_SETTLE_MS)).await;
+                        let _ = weak.update(cx, |panel, cx| {
+                            if panel.width_debounce_generation == generation
+                                && let Some(width) = panel.requested_editor_width.take()
                             {
-                                let actual = scroll.clamp(first, first + 2. * line_height);
-                                v.editor_scroll_anchor = Some((first, actual));
+                                panel.editor_layout_width = Some(width);
+                                cx.notify();
                             }
                         });
-                    });
-                });
+                    }));
+                }
+                settled
             }
-            Self::editor_element(&self.input).into_any_element()
-        } else {
-            let mut body = div()
-                .id("reading")
-                .size_full()
-                .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .track_scroll(&self.reading_scroll)
-                .track_focus(&self.reading_focus)
-                .key_context("Input")
-                .px(px(12.))
-                .pb_3()
-                .cursor_text();
-            if self.input.read(cx).text().len() == 0 {
-                body = body.child(
-                    div()
-                        .text_color(design::placeholder_color(paper))
-                        .child(NOTE_PLACEHOLDER),
-                )
-            } else {
-                let panel = cx.weak_entity();
-                let image_panel = panel.clone();
-                let preview = self
-                    .preview
-                    .get_or_insert_with(|| Preview::new(self.input.read(cx).value()));
-                body = body.child(preview.render(
-                    &self.note.path,
-                    paper,
-                    accent,
-                    Rc::new(move |offset, checked, window, cx| {
-                        let _ = panel.update(cx, |panel, cx| {
-                            panel.toggle_markdown_task(offset, checked, window, cx)
-                        });
-                    }),
-                    Rc::new(move |path, position, window, cx| {
-                        if let Some(position) = position {
-                            let _ = image_panel.update(cx, |panel, cx| {
-                                panel.open_image_menu(path, position, window, cx);
-                            });
-                        } else {
-                            send(Command::OpenImage(path.to_owned()));
-                        }
-                    }),
-                    &self.reading,
-                ));
+            Some(settled) => {
+                self.requested_editor_width = None;
+                settled
             }
-            if !self.folded
-                && let Some((offset, relative_y)) = self.reading_anchor.take()
-            {
-                self.reading_scroll.set_offset(point(px(0.), px(0.)));
-                let content_top = Rc::new(Cell::new(None));
-                let measured_top = content_top.clone();
-                body = body.child(
-                    canvas(
-                        move |bounds, _, _| measured_top.set(Some(bounds.bottom())),
-                        |_, _, _, _| {},
-                    )
+            None => {
+                self.editor_layout_width = Some(actual_editor_width);
+                actual_editor_width
+            }
+        };
+        self.editor
+            .update(cx, |editor, cx| editor.ensure_layout(editor_width, w, cx));
+        let layout = self.editor.read(cx).layout();
+        let content_height = layout.as_ref().map_or(px(0.), |layout| layout.height);
+        let scroll_handle = self.editor.read(cx).scroll_handle();
+
+        let editor_area = div()
+            .id("note-text-area")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|panel, event: &MouseDownEvent, window, cx| {
+                    if !panel.folded {
+                        cx.stop_propagation();
+                        panel.open_text_menu(event.position, window, cx);
+                    }
+                }),
+            )
+            .capture_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
+                let keystroke = &event.keystroke;
+                if !panel.folded
+                    && keystroke.key.eq_ignore_ascii_case("v")
+                    && keystroke.modifiers.secondary()
+                    && panel.paste_images(window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_drop(cx.listener(|panel, files: &ExternalPaths, window, cx| {
+                if panel.folded {
+                    return;
+                }
+                let images: Vec<_> = files
+                    .paths()
+                    .iter()
+                    .filter(|path| attachments::is_image_file(path))
+                    .cloned()
+                    .map(ImageInput::File)
+                    .collect();
+                if !images.is_empty() {
+                    panel.insert_images(images, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .id("editor-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll_handle)
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .min_h_full()
+                            .h(content_height)
+                            .child(self.editor_body(layout, cx)),
+                    ),
+            )
+            // The scrollbar must be a sibling of the scroll container, not a
+            // child: children of an overflow container scroll with its content.
+            // This overlay is always visible when the note overflows.
+            .child(
+                // Scrollbar must sit in its own absolute overlay. As a direct
+                // flex child it would take its static position at the bottom
+                // of the editor instead of floating over the right edge.
+                div()
                     .absolute()
                     .top_0()
                     .left_0()
-                    .h(px(0.))
-                    .w(px(0.)),
-                );
-                let panel = cx.weak_entity();
-                w.on_next_frame(move |w, cx| {
-                    let _ = panel.update(cx, |v, cx| {
-                        if v.editing || v.folded {
-                            v.reading_anchor = Some((offset, relative_y));
-                            v.restoring_reading = false;
-                            return;
-                        }
-                        if let (Some(y), Some(top)) =
-                            (v.reading.y_for_source(offset), content_top.get())
-                        {
-                            let scroll = &v.reading_scroll;
-                            let viewport = scroll.bounds();
-                            let top_inset = px(8.).min(viewport.size.height / 4.);
-                            let bottom_inset = px(48.).min(viewport.size.height / 2.);
-                            let anchor_y =
-                                relative_y.clamp(top_inset, viewport.size.height - bottom_inset);
-                            let target = anchor_y - (y - top);
-                            scroll.set_offset(point(
-                                px(0.),
-                                target.clamp(-scroll.max_offset().height, px(0.)),
-                            ));
-                        }
-                        v.restoring_reading = false;
-                        cx.notify();
-                        w.refresh();
-                    });
-                });
-            }
-            let body = body
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|v, event: &MouseDownEvent, w, cx| {
-                        v.reading.begin(event.position);
-                        v.reading_focus.focus(w);
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_move(cx.listener(|v, event: &MouseMoveEvent, _, cx| {
-                    if event.dragging() && v.reading.extend(event.position) {
-                        cx.notify();
-                    }
-                }))
-                .on_action(cx.listener(|v, _: &Copy, _, cx| {
-                    if let Some(text) = v.reading.copied_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        cx.stop_propagation();
-                    }
-                }))
-                .on_action(cx.listener(|v, _: &SelectAll, _, cx| {
-                    v.reading.select_all();
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .on_click(cx.listener(|v, event: &ClickEvent, w, cx| {
-                    if event.standard_click() && !v.reading.has_selection() {
-                        v.edit_at(event.position(), w, cx);
-                    }
-                }));
-            if self.restoring_reading {
-                // Keep the editor visible while the preview lays out its anchor.
-                div()
-                    .relative()
-                    .size_full()
-                    .child(body.opacity(0.))
+                    .right_0()
+                    .bottom_0()
                     .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .child(Self::editor_element(&self.input)),
-                    )
-                    .into_any_element()
-            } else {
-                body.into_any_element()
-            }
-        };
-        let show_markdown_toolbar = self.editing
-            && self.rename_input.is_none()
-            && !self.color_picker_open
-            && self.input.read(cx).focus_handle(cx).is_focused(w);
+                        Scrollbar::vertical(&scroll_handle)
+                            .id("editor-scrollbar")
+                            .scrollbar_show(ScrollbarShow::Always),
+                    ),
+            );
+
+        let link_strip = self.link_input.as_ref().map(|_| self.link_strip(w, cx));
+        let toolbar = self.editor_toolbar(w, cx);
+
         let content = div()
             .id("paper")
             .relative()
-            .border_1()
-            .border_color(transparent_black())
             .flex()
             .flex_col()
             .size_full()
@@ -598,54 +567,12 @@ impl Render for Panel {
                     .text_color(rgb(paper.accent_color(design::DANGER_HOVER)))
                     .child(message)
             }))
+            .child(editor_area)
+            .children(link_strip)
+            .child(toolbar)
             .child(
                 div()
-                    .id("note-text-area")
-                    .flex_1()
-                    .min_h_0()
-                    .px_1()
-                    .capture_action(cx.listener(|panel, _: &Paste, window, cx| {
-                        if !panel.folded && panel.paste_images(window, cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .on_drop(cx.listener(|panel, files: &ExternalPaths, window, cx| {
-                        if panel.folded {
-                            return;
-                        }
-                        let images: Vec<_> = files
-                            .paths()
-                            .iter()
-                            .filter(|path| attachments::is_image_file(path))
-                            .cloned()
-                            .map(ImageInput::File)
-                            .collect();
-                        if !images.is_empty() {
-                            panel.insert_images(images, Some(window.mouse_position()), window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_any_mouse_down(cx.listener(|v, event: &MouseDownEvent, window, cx| {
-                        if event.button == MouseButton::Right && v.editing && !v.folded {
-                            cx.stop_propagation();
-                            v.open_text_menu(event.position, window, cx);
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|v, event: &MouseDownEvent, window, cx| {
-                            if !v.editing && !v.folded && !v.restoring_reading {
-                                cx.stop_propagation();
-                                v.open_text_menu(event.position, window, cx);
-                            }
-                        }),
-                    )
-                    .child(content),
-            )
-            .children(show_markdown_toolbar.then(|| self.markdown_toolbar(w, cx)))
-            .child(
-                div()
-                    .h(px(if show_markdown_toolbar { 3. } else { 6. }))
+                    .h(px(3.))
                     .w_full()
                     .cursor(CursorStyle::ResizeUpDown)
                     .on_mouse_down(MouseButton::Left, |_, w, _cx| {
@@ -673,7 +600,7 @@ impl Render for Panel {
                 .with_priority(1)
             }));
         // AppKit resizes the hit area while the paper slides. Keep the text
-        // at its expanded width so Markdown and toolbars never reflow into a tab.
+        // at its expanded width so the toolbar never reflows into a tab.
         #[cfg(target_os = "macos")]
         let content = if let (Some(paper), Some([_, _, width, height])) =
             (self.dock_surface, self.note.rect)
@@ -750,12 +677,29 @@ impl Render for Panel {
 #[cfg(target_os = "macos")]
 impl Panel {
     pub(crate) fn smoke_edit(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
-        self.edit_at(point(px(20.), px(60.)), w, cx);
-        self.input
-            .update(cx, |input, cx| input.set_value(text.to_owned(), w, cx));
+        self.editor
+            .update(cx, |editor, cx| editor.smoke_set_text(text, w, cx));
     }
 
-    pub(crate) fn smoke_preview(&self, text: &str, cx: &App) -> bool {
-        !self.editing && self.preview.is_some() && self.input.read(cx).value().as_ref() == text
+    pub(crate) fn smoke_text(&self, cx: &App) -> String {
+        self.editor.read(cx).smoke_text()
+    }
+
+    pub(crate) fn smoke_type(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.smoke_type(text, w, cx));
+    }
+
+    pub(crate) fn smoke_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        secondary: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.smoke_key(key, shift, secondary, w, cx)
+        });
     }
 }

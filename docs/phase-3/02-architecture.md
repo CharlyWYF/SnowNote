@@ -17,10 +17,10 @@
 | 命令 | 结果 |
 |---|---|
 | cargo fmt --all -- --check | 通过 |
-| cargo test --locked --offline --all-targets | 11 项共享测试、6 项 Mac 测试通过 |
+| cargo test --locked --all-targets | 31 项共享测试、10 项 Mac 端测试通过 |
 | cargo clippy --locked --offline --all-targets -- -D warnings | 通过。依赖仍报告 vendor/image 的未使用代码及 block 0.1.6、proc-macro-error2 2.0.1 的未来兼容警告 |
 | packaging/macos/bundle.sh | 构建、plist 和本地签名校验通过 |
-| target/SnowNote.app/Contents/MacOS/SnowNote --smoke | 隔离目录通过。覆盖双窗口保存、预览、关闭恢复、三侧动画及尺寸、响应者和命中检查、附件另存、退出前保存 |
+| target/SnowNote.app/Contents/MacOS/SnowNote --smoke | 隔离目录通过。覆盖双窗口保存、WYSIWYG 文本的保存与恢复、关闭恢复、三侧动画及尺寸、响应者和命中检查、附件另存、退出前保存 |
 | cargo check --locked --offline --target x86_64-pc-windows-msvc --all-targets | 未完成。ring 0.17.14 的 C 编译找不到目标 assert.h，尚无法判定 Windows 应用编译结果 |
 
 .github/workflows/ci.yml 已对 push 和 PR 运行 macos-latest 与 windows-latest 的格式、Clippy、测试和构建。本地工作区尚不等于远端提交，未核验该版本的远端结果。CI 未运行 GUI 自检。src/platform/macos/menu.rs 的 configure 在测试模式跳过 watch，src/app/smoke.rs 用 smoke_edit 直接设置编辑值，因此自检通过无法证明真实鼠标悬停、中文输入或空闲功耗正常。
