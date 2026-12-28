@@ -17,6 +17,7 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
                 let live = &state.live[&id];
                 live.window
                     .update(cx, |_, w, cx| {
+                        platform::check_input_route(w);
                         live.view
                             .update(cx, |panel, cx| panel.smoke_edit(text, w, cx));
                     })
@@ -109,6 +110,9 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
                                 size(px(width as f32), px(height as f32))
                             );
                             assert_eq!(p.folded, folded);
+                            if !folded {
+                                platform::check_input_route(w);
+                            }
                             assert_eq!(
                                 (width, height),
                                 match (edge, folded) {

@@ -186,7 +186,14 @@ impl Placement {
         };
         // AppKit's titled mask clips all four corners, even on a transparent window.
         if !w.styleMask().is_empty() {
+            // Rebuilding the AppKit frame resets the responder that GPUI
+            // installed for keyboard, IME and mouse-moved events. Restore it
+            // once, without activating the window or interrupting later edits.
+            let responder = w.firstResponder();
             w.setStyleMask(objc2_app_kit::NSWindowStyleMask::Borderless);
+            if let Some(view) = responder {
+                w.makeFirstResponder(Some(&view));
+            }
         }
         let shadow = done && !folded;
         if w.hasShadow() != shadow {
@@ -321,4 +328,29 @@ pub fn drag(key: WindowRef, resize: bool, cx: &mut App) {
         });
     })
     .detach();
+}
+
+pub(crate) fn check_input_route(window: &Window) {
+    let view = gpui_view(window);
+    let win = view.window().expect("attached GPUI view");
+    let responder = win.firstResponder().expect("window first responder");
+    let active = Retained::as_ptr(&responder).cast::<()>() == Retained::as_ptr(&view).cast::<()>();
+    println!(
+        "GPUI responder={active}, mouseMoved={}, keyable={}, mask={:?}",
+        win.acceptsMouseMovedEvents(),
+        win.canBecomeKeyWindow(),
+        win.styleMask()
+    );
+    assert!(active && win.acceptsMouseMovedEvents() && win.canBecomeKeyWindow());
+    let content = win.contentView().unwrap();
+    let size = content.bounds().size;
+    for point in [
+        NSPoint::new(22., size.height - 15.),
+        NSPoint::new(size.width / 2., size.height / 2.),
+    ] {
+        let hit = content
+            .hitTest(point)
+            .expect("toolbar and body must be hit-testable");
+        assert_eq!(Retained::as_ptr(&hit), Retained::as_ptr(&view));
+    }
 }
