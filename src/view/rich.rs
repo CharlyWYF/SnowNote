@@ -25,14 +25,12 @@ use std::{
 
 pub(super) const NOTE_PLACEHOLDER: &str = "❆试试把我拖到屏幕边缘吧❆";
 
-const PAD_LEFT: f32 = 14.;
-const GUTTER: f32 = 22.;
 // Leave room for the editor's overlay scrollbar so text never sits underneath
-// its draggable track.
-const PAD_RIGHT: f32 = 20.;
+// its draggable track, and keep the opposite margin the same width.
+const PAD_HORIZONTAL: f32 = 20.;
+const GUTTER: f32 = 22.;
 const PAD_TOP: f32 = 8.;
 const PAD_BOTTOM: f32 = 24.;
-const TEXT_X: f32 = PAD_LEFT + GUTTER;
 const BASE_FONT: f32 = 15.;
 const BASE_LINE: f32 = 24.;
 const H1_FONT: f32 = 25.;
@@ -82,16 +80,16 @@ enum ChangeKind {
     Other,
 }
 
-#[derive(Clone, Copy)]
 enum Marker {
     None,
     Bullet,
-    Ordered(usize),
+    Ordered(ShapedLine),
     Todo(bool),
 }
 
 enum BlockKindLayout {
     Text {
+        text_x: Pixels,
         wrapped: Box<WrappedLine>,
         line_height: Pixels,
         font_size: Pixels,
@@ -302,6 +300,7 @@ fn caret_geometry(layout: &EditorLayout, position: DocPos) -> Option<CaretGeomet
         wrapped,
         line_height,
         font_size,
+        text_x,
         ..
     } = &block.kind
     else {
@@ -312,7 +311,7 @@ fn caret_geometry(layout: &EditorLayout, position: DocPos) -> Option<CaretGeomet
         .unwrap_or_else(|| gpui::point(px(0.), px(0.)));
     let height = (*font_size * 1.25).min(*line_height - px(2.));
     Some(CaretGeometry {
-        x: px(TEXT_X) + point.x,
+        x: *text_x + point.x,
         top: block.top + point.y + (*line_height - height) / 2.,
         height,
     })
@@ -357,13 +356,14 @@ fn hit_test(layout: &EditorLayout, point: Point<Pixels>) -> Hit {
                 wrapped,
                 line_height,
                 line_ranges,
+                text_x,
                 ..
             } => {
                 let text_len = wrapped.len();
                 let line_count = line_ranges.len().max(1);
                 let local_y = (point.y - block.top).max(px(0.));
                 let line_index = ((local_y / *line_height) as usize).min(line_count - 1);
-                let local_x = point.x - px(TEXT_X);
+                let local_x = point.x - *text_x;
                 let byte = wrapped
                     .closest_index_for_position(
                         gpui::point(local_x, *line_height * line_index as f32),
@@ -711,7 +711,7 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) -> EditorLayout {
         let width = width.max(px(120.));
-        let text_width = (width - px(TEXT_X) - px(PAD_RIGHT)).max(px(48.));
+        let content_width = (width - px(PAD_HORIZONTAL) - px(PAD_HORIZONTAL)).max(px(48.));
         let family = Theme::global(cx).font_family.clone();
         let accent: Hsla = rgb(self.paper.accent_color(cx.global::<Accent>().rgb())).into();
         let foreground: Hsla = rgb(self.paper.foreground()).into();
@@ -762,6 +762,35 @@ impl RichEditor {
                     } else {
                         ordered_number = 0;
                     }
+                    let marker = match kind {
+                        BlockKind::Bullet => Marker::Bullet,
+                        BlockKind::Ordered => {
+                            let number = SharedString::from(format!("{ordered_number}."));
+                            let run = TextRun {
+                                len: number.len(),
+                                font: font(Theme::global(cx).mono_font_family.clone()),
+                                color: accent,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            Marker::Ordered(window.text_system().shape_line(
+                                number,
+                                px(13.),
+                                &[run],
+                                None,
+                            ))
+                        }
+                        BlockKind::Todo(checked) => Marker::Todo(checked),
+                        _ => Marker::None,
+                    };
+                    let indent = match &marker {
+                        Marker::None => px(0.),
+                        Marker::Ordered(number) => px(GUTTER).max(number.width + px(4.)),
+                        Marker::Bullet | Marker::Todo(_) => px(GUTTER),
+                    };
+                    let text_x = px(PAD_HORIZONTAL) + indent;
+                    let text_width = (content_width - indent).max(px(48.));
                     let (font_size, line_height) = text_metrics(kind);
                     let composing = composition.as_ref().and_then(|(start, end)| {
                         (start.block == index && end.block == index && end.offset > start.offset)
@@ -769,6 +798,7 @@ impl RichEditor {
                     });
                     let mut hasher = DefaultHasher::new();
                     kind.hash(&mut hasher);
+                    text_width.hash(&mut hasher);
                     for span in spans {
                         span.text.hash(&mut hasher);
                         span.bold.hash(&mut hasher);
@@ -815,15 +845,9 @@ impl RichEditor {
                     } = cached;
                     let line_count = line_ranges.len().max(1);
                     let height = line_height * line_count as f32;
-                    let marker = match kind {
-                        BlockKind::Bullet => Marker::Bullet,
-                        BlockKind::Ordered => Marker::Ordered(ordered_number.max(1)),
-                        BlockKind::Todo(checked) => Marker::Todo(checked),
-                        _ => Marker::None,
-                    };
                     let checkbox = kind.is_todo().then(|| {
                         Bounds::new(
-                            gpui::point(px(PAD_LEFT + 3.), y + (line_height - px(CHECKBOX)) / 2.),
+                            gpui::point(px(PAD_HORIZONTAL), y + (line_height - px(CHECKBOX)) / 2.),
                             size(px(CHECKBOX), px(CHECKBOX)),
                         )
                     });
@@ -831,6 +855,7 @@ impl RichEditor {
                         top: y,
                         height,
                         kind: BlockKindLayout::Text {
+                            text_x,
                             wrapped: Box::new(wrapped),
                             line_height,
                             font_size,
@@ -847,12 +872,12 @@ impl RichEditor {
                         Some((path, ratio)) => {
                             // Images always span the full content width; height
                             // follows the original aspect ratio without a cap.
-                            let width = text_width;
+                            let width = content_width;
                             let height = width / ratio;
-                            let x = px(TEXT_X);
+                            let x = px(PAD_HORIZONTAL);
                             (Some(path), x, width, height)
                         }
-                        None => (None, px(TEXT_X), text_width, px(36.)),
+                        None => (None, px(PAD_HORIZONTAL), content_width, px(36.)),
                     };
                     images.push(ImageLayout {
                         block: index,
@@ -1470,7 +1495,7 @@ impl RichEditor {
         let Some(caret) = caret_geometry(&layout, focus) else {
             return;
         };
-        let preferred_x = self.preferred_x.unwrap_or(caret.x - px(TEXT_X));
+        let preferred_x = self.preferred_x.unwrap_or(caret.x);
         let target = self.vertical_target(&layout, focus, preferred_x, down);
         if let Some((position, x)) = target {
             let position = self.document.clamp_position(position);
@@ -1499,6 +1524,7 @@ impl RichEditor {
         let BlockKindLayout::Text {
             wrapped,
             line_height,
+            text_x,
             ..
         } = &block.kind
         else {
@@ -1510,7 +1536,10 @@ impl RichEditor {
         let next_line = line + i32::from(down) - i32::from(!down);
         if (0..line_count).contains(&next_line) {
             let index = wrapped
-                .closest_index_for_position(point(x, *line_height * next_line as f32), *line_height)
+                .closest_index_for_position(
+                    point(x - *text_x, *line_height * next_line as f32),
+                    *line_height,
+                )
                 .unwrap_or_else(|index| index);
             return Some((DocPos::new(focus.block, index), x));
         }
@@ -1527,6 +1556,7 @@ impl RichEditor {
         let BlockKindLayout::Text {
             wrapped,
             line_height,
+            text_x,
             ..
         } = &target.kind
         else {
@@ -1538,7 +1568,10 @@ impl RichEditor {
             wrapped.wrap_boundaries().len()
         };
         let index = wrapped
-            .closest_index_for_position(point(x, *line_height * target_line as f32), *line_height)
+            .closest_index_for_position(
+                point(x - *text_x, *line_height * target_line as f32),
+                *line_height,
+            )
             .unwrap_or_else(|index| index);
         Some((DocPos::new(target_block, index), x))
     }
@@ -2180,6 +2213,7 @@ fn paint_editor(
                 wrapped,
                 line_height,
                 line_ranges,
+                text_x,
                 ..
             } = &block.kind
             else {
@@ -2200,7 +2234,7 @@ fn paint_editor(
                 let top = origin.y + block.top + *line_height * line_index as f32 + px(3.);
                 let quad = if range.start == range.end && from <= range.start && range.end <= to {
                     Some(Bounds::new(
-                        gpui::point(origin.x + px(TEXT_X), top),
+                        gpui::point(origin.x + *text_x, top),
                         size(px(4.), *line_height - px(6.)),
                     ))
                 } else {
@@ -2211,7 +2245,7 @@ fn paint_editor(
                         let x0 = wrapped.unwrapped_layout.x_for_index(line_from) - line_start_x;
                         let x1 = wrapped.unwrapped_layout.x_for_index(line_to) - line_start_x;
                         Some(Bounds::new(
-                            gpui::point(origin.x + px(TEXT_X) + x0, top),
+                            gpui::point(origin.x + *text_x + x0, top),
                             size((x1 - x0).max(px(0.)), *line_height - px(6.)),
                         ))
                     } else {
@@ -2234,20 +2268,21 @@ fn paint_editor(
             line_height,
             marker,
             checkbox,
+            text_x,
             ..
         } = &block.kind
         else {
             continue;
         };
         let hovered = hovered_checkbox == Some(index);
-        let text_origin = gpui::point(origin.x + px(TEXT_X), origin.y + block.top);
+        let text_origin = gpui::point(origin.x + *text_x, origin.y + block.top);
         let _ = wrapped.paint(text_origin, *line_height, TextAlign::Left, None, window, cx);
         match marker {
             Marker::None => {}
             Marker::Bullet => {
                 let radius = px(2.5);
                 let center = gpui::point(
-                    origin.x + px(PAD_LEFT + GUTTER / 2.),
+                    origin.x + px(PAD_HORIZONTAL + 2.5),
                     origin.y + block.top + *line_height / 2.,
                 );
                 let bounds = Bounds::new(
@@ -2257,28 +2292,9 @@ fn paint_editor(
                 window.paint_quad(fill(bounds, accent).corner_radii(radius));
             }
             Marker::Ordered(number) => {
-                let number = format!("{number}.");
-                let run = TextRun {
-                    len: number.len(),
-                    // A monospaced face keeps digits and the trailing dot in
-                    // the same columns from row to row; right alignment then
-                    // makes the markers line up along the text edge.
-                    font: font(Theme::global(cx).mono_font_family.clone()),
-                    color: accent,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window.text_system().shape_line(
-                    SharedString::from(number),
-                    px(13.),
-                    &[run],
-                    None,
-                );
-                let width = shaped.width;
-                let _ = shaped.paint(
+                let _ = number.paint(
                     gpui::point(
-                        origin.x + px(PAD_LEFT) + px(GUTTER) - px(4.) - width,
+                        origin.x + px(PAD_HORIZONTAL),
                         origin.y + block.top + (*line_height - px(BASE_LINE)) / 2.,
                     ),
                     px(BASE_LINE),
@@ -2327,9 +2343,10 @@ fn paint_editor(
         && let Some(placeholder) = &layout.placeholder
         && let Some(first) = layout.blocks.first()
         && visible(first)
+        && let BlockKindLayout::Text { text_x, .. } = &first.kind
     {
         let _ = placeholder.paint(
-            gpui::point(origin.x + px(TEXT_X), origin.y + first.top),
+            gpui::point(origin.x + *text_x, origin.y + first.top),
             px(BASE_LINE),
             window,
             cx,

@@ -514,25 +514,22 @@ impl Render for Panel {
                             .child(self.editor_body(layout, cx)),
                     ),
             )
-            // The scrollbar must be a sibling of the scroll container, not a
-            // child: children of an overflow container scroll with its content.
-            // This overlay is always visible when the note overflows.
-            .child(
-                // Scrollbar must sit in its own absolute overlay. As a direct
-                // flex child it would take its static position at the bottom
-                // of the editor instead of floating over the right edge.
+            // Keep the overlay outside the scroll container so it stays fixed
+            // at the editor edge and fades with the top bar.
+            .children((!self.folded && self.alpha > 0.).then(|| {
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
                     .right_0()
                     .bottom_0()
+                    .opacity(self.alpha)
                     .child(
                         Scrollbar::vertical(&scroll_handle)
                             .id("editor-scrollbar")
                             .scrollbar_show(ScrollbarShow::Always),
-                    ),
-            );
+                    )
+            }));
 
         let link_strip = self.link_input.as_ref().map(|_| self.link_strip(w, cx));
         let show_toolbar = !self.folded

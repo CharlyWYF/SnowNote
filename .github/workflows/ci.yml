@@ -1,5 +1,5 @@
 name: Desktop CI
-on: [push, pull_request]
+on: workflow_dispatch
 permissions:
   contents: read
 
@@ -21,12 +21,12 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets
       - run: cargo +stable test --locked --all-targets
       - run: cargo +stable build --locked --bin SnowNote
-        if: runner.os != 'Windows' || github.event_name != 'push'
+        if: runner.os != 'Windows'
       - name: Build Windows test executable
-        if: runner.os == 'Windows' && github.event_name == 'push'
+        if: runner.os == 'Windows'
         run: cargo +stable build --release --locked --bin SnowNote
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows' && github.event_name == 'push'
+        if: runner.os == 'Windows'
         with:
           name: SnowNote-Windows-x64-${{ github.sha }}
           path: target/release/SnowNote.exe
