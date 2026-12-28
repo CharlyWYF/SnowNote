@@ -23,11 +23,10 @@ impl Panel {
             else {
                 return;
             };
-            // SetWindowPos delivers WM_SIZE immediately. Let GPUI handle it
-            // with the app and window available for its resize callback.
+            // Native frame changes can synchronously re-enter the GPUI resize callback.
             let placement = platform::placement(&note, window_ref, folded);
             let start = platform::rect(window_ref);
-            if animated && cfg!(windows) && platform::animations_enabled() {
+            if animated && platform::animations_enabled() {
                 let duration = if folded {
                     design::DOCK_CLOSE_DURATION
                 } else {

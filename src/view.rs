@@ -672,6 +672,34 @@ impl Render for Panel {
                 )
                 .with_priority(1)
             }));
+        // AppKit resizes the hit area while the paper slides. Keep the text
+        // at its expanded width so Markdown and toolbars never reflow into a tab.
+        #[cfg(target_os = "macos")]
+        let content = if let (Some(paper), Some([_, _, width, height])) =
+            (self.dock_surface, self.note.rect)
+        {
+            let full_width = px(width as f32);
+            let full_height = px(height as f32);
+            let x = if self.note.edge == crate::docking::Edge::Top as i32 {
+                (paper.size.width - full_width) / 2.
+            } else {
+                paper.left()
+            };
+            let visible = if self.note.edge == crate::docking::Edge::Top as i32 {
+                w.viewport_size().height / full_height
+            } else {
+                w.viewport_size().width / full_width
+            };
+            content
+                .absolute()
+                .left(x)
+                .top(paper.top())
+                .w(full_width)
+                .h(full_height)
+                .opacity(((visible - 0.2) / 0.65).clamp(0., 1.))
+        } else {
+            content
+        };
         surface.child(content).into_any_element()
     }
 }

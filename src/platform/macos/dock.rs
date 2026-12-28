@@ -11,28 +11,44 @@ pub fn snap(frame: NSRect, area: NSRect) -> Option<Edge> {
     docking::snap(l, r, t, None)
 }
 
+pub const STRIP: f64 = 16.;
+
 pub fn place(original: NSRect, area: NSRect, edge: Edge, folded: bool) -> NSRect {
-    let mut size = original.size;
-    if folded {
-        size = match edge {
-            Edge::Top => NSSize::new(f64::from(TAB_WIDTH), 20.),
-            _ => NSSize::new(20., f64::from(TAB_HEIGHT)),
-        };
-    }
+    // Clamp the expanded paper first so both states share one anchor.
+    let mut f = original;
     let left = area.origin.x;
     let bottom = area.origin.y;
-    let right = left + (area.size.width - size.width).max(0.);
-    let top = bottom + (area.size.height - size.height).max(0.);
-    let x = match edge {
+    let right = left + (area.size.width - f.size.width).max(0.);
+    let top = bottom + (area.size.height - f.size.height).max(0.);
+    f.origin.x = match edge {
         Edge::Left => left,
         Edge::Right => right,
-        Edge::Top => original.origin.x.clamp(left, right),
+        Edge::Top => f.origin.x.clamp(left, right),
     };
-    let y = match edge {
-        Edge::Top => top,
-        _ => (original.origin.y + original.size.height - size.height).clamp(bottom, top),
+    f.origin.y = if edge == Edge::Top {
+        top
+    } else {
+        f.origin.y.clamp(bottom, top)
     };
-    NSRect::new(NSPoint::new(x, y), size)
+    if folded {
+        match edge {
+            Edge::Top => {
+                let width = f.size.width.min(f64::from(TAB_WIDTH));
+                f.origin.x += ((f.size.width - width) / 2.).round();
+                f.origin.y += f.size.height - STRIP;
+                f.size = NSSize::new(width, STRIP);
+            }
+            Edge::Left | Edge::Right => {
+                let height = f.size.height.min(f64::from(TAB_HEIGHT));
+                if edge == Edge::Right {
+                    f.origin.x += f.size.width - STRIP;
+                }
+                f.origin.y += f.size.height - height;
+                f.size = NSSize::new(STRIP, height);
+            }
+        }
+    }
+    f
 }
 
 #[cfg(test)]
@@ -56,12 +72,12 @@ mod tests {
         let w = rect(680., 400., 320., 240.);
         assert_eq!(
             place(w, a, Edge::Right, true),
-            rect(980., 496., 20., f64::from(TAB_HEIGHT))
+            rect(984., 496., 16., f64::from(TAB_HEIGHT))
         );
         assert_eq!(place(w, a, Edge::Right, false), w);
         assert_eq!(
             place(w, a, Edge::Top, true),
-            rect(680., 780., f64::from(TAB_WIDTH), 20.)
+            rect(756., 784., f64::from(TAB_WIDTH), 16.)
         );
     }
 }

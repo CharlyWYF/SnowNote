@@ -1,3 +1,4 @@
+mod animation;
 mod dock;
 mod menu;
 mod pasteboard;
@@ -43,6 +44,7 @@ struct Native {
     inside: bool,
     revealed: bool,
     moving: bool,
+    animating: bool,
 }
 thread_local! {
     static WINDOWS: RefCell<HashMap<WindowRef,Native>> = RefCell::new(HashMap::new());
@@ -68,6 +70,7 @@ pub fn window_ref(window: &Window) -> WindowRef {
             inside: false,
             revealed: false,
             moving: false,
+            animating: false,
         });
     });
     key
@@ -117,8 +120,9 @@ pub fn work_area(key: WindowRef) -> [i32; 4] {
 }
 pub fn pointer_is_outside(key: WindowRef) -> bool {
     WINDOWS.with_borrow(|map| {
-        map.get(&key)
-            .is_none_or(|v| !v.moving && !dock::contains(v.win.frame(), NSEvent::mouseLocation()))
+        map.get(&key).is_none_or(|v| {
+            !v.moving && !v.animating && !dock::contains(v.win.frame(), NSEvent::mouseLocation())
+        })
     })
 }
 pub fn snap_after_drag(n: &mut Note, r: [i32; 4]) {
@@ -126,14 +130,20 @@ pub fn snap_after_drag(n: &mut Note, r: [i32; 4]) {
     n.edge = snap(f, work(f)).map_or(0, |e| e as i32);
     n.rect = Some(r);
 }
-pub struct Placement(NSRect);
+pub struct Placement {
+    target: NSRect,
+    full: NSSize,
+}
 pub fn placement(n: &Note, key: WindowRef, fold: bool) -> Placement {
     let mut f = frame(n.rect.unwrap_or_else(|| rect(key)));
     let area = work(f);
     f.size.width = f.size.width.clamp(280., area.size.width.max(280.));
     f.size.height = f.size.height.clamp(180., area.size.height.max(180.));
     if let Some(edge) = Edge::from_saved(n.edge) {
-        return Placement(place(f, area, edge, fold));
+        return Placement {
+            target: place(f, area, edge, fold),
+            full: f.size,
+        };
     }
     f.origin.x = f.origin.x.clamp(
         area.origin.x,
@@ -143,7 +153,10 @@ pub fn placement(n: &Note, key: WindowRef, fold: bool) -> Placement {
         area.origin.y,
         area.origin.y + (area.size.height - f.size.height).max(0.),
     );
-    Placement(f)
+    Placement {
+        target: f,
+        full: f.size,
+    }
 }
 fn level(w: &NSWindow, top: bool) {
     w.setLevel(if top {
@@ -158,12 +171,30 @@ impl Placement {
         n: &Note,
         key: WindowRef,
         folded: bool,
-        _start: [i32; 4],
-        _progress: f32,
+        start: [i32; 4],
+        progress: f32,
     ) -> Option<Bounds<Pixels>> {
         let w = window(key)?;
         // Called by Panel's foreground task outside the GPUI app borrow.
-        w.setFrame_display(self.0, true);
+        let done = progress >= 1.;
+        let edge = Edge::from_saved(n.edge);
+        let current = match edge {
+            Some(edge) if !done => {
+                animation::interpolate(frame(start), self.target, edge, progress)
+            }
+            _ => self.target,
+        };
+        // AppKit's titled mask clips all four corners, even on a transparent window.
+        if !w.styleMask().is_empty() {
+            w.setStyleMask(objc2_app_kit::NSWindowStyleMask::Borderless);
+        }
+        let shadow = done && !folded;
+        if w.hasShadow() != shadow {
+            w.setHasShadow(shadow);
+        }
+        if w.frame() != current {
+            w.setFrame_display(current, true);
+        }
         if !w.isVisible() && !w.isMiniaturized() {
             w.orderFront(None);
         }
@@ -172,17 +203,16 @@ impl Placement {
                 return false;
             };
             v.folded = folded;
-            v.watching = n.edge != 0;
-            v.inside = dock::contains(self.0, NSEvent::mouseLocation());
+            v.animating = !done;
+            v.watching = done && n.edge != 0;
+            v.inside = dock::contains(current, NSEvent::mouseLocation());
             v.revealed
         });
-        level(&w, folded || n.pin || revealed);
-        folded.then(|| {
-            Bounds::new(
-                point(px(0.), px(0.)),
-                size(px(self.0.size.width as f32), px(self.0.size.height as f32)),
-            )
-        })
+        level(&w, !done || folded || n.pin || revealed);
+        if done && !folded {
+            return None;
+        }
+        edge.map(|e| animation::paper(current.size, self.full, e))
     }
 }
 pub fn set_tray_reveal(key: WindowRef, on: bool, pin: bool) {
@@ -199,6 +229,9 @@ pub fn set_tray_reveal(key: WindowRef, on: bool, pin: bool) {
     }
 }
 pub fn animations_enabled() -> bool {
+    if testing() && std::env::var_os("SNOWNOTE_SMOKE_REDUCE_MOTION").is_some() {
+        return false;
+    }
     !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 pub fn hide_tooltip(key: WindowRef) {
@@ -241,6 +274,9 @@ fn watch(cx: &mut App) {
 }
 
 pub fn drag(key: WindowRef, resize: bool, cx: &mut App) {
+    if WINDOWS.with_borrow(|map| map.get(&key).is_none_or(|v| v.animating || v.moving)) {
+        return;
+    }
     let Some(w) = window(key) else { return };
     let initial = w.frame();
     let start = NSEvent::mouseLocation();

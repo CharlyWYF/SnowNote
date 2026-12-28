@@ -23,7 +23,6 @@ pub const COLOR_PICKER_BORDER: u32 = 0xc8ced7;
 pub const DOCK_FRAME_INTERVAL: Duration = Duration::from_millis(8);
 pub const DOCK_OPEN_DURATION: Duration = Duration::from_millis(331);
 pub const DOCK_CLOSE_DURATION: Duration = Duration::from_millis(291);
-#[cfg(windows)]
 pub const DOCK_REBOUND_DISTANCE: f32 = 55.;
 #[cfg(windows)]
 pub const DOCK_EDGE_REBOUND_DISTANCE: f32 = 27.;
@@ -45,7 +44,6 @@ pub fn paper_surface(paper: PaperColor, opacity: f32) -> Div {
         }))
 }
 
-#[cfg(windows)]
 pub fn dock_easing(progress: f32) -> f32 {
     let sample = |t: f32, first: f32, second: f32| {
         let rest = 1. - t;

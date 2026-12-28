@@ -80,7 +80,23 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
                     });
                 })
                 .unwrap();
-                Timer::after(Duration::from_millis(220)).await;
+                // Sample the native window, not just the destination rectangle.
+                Timer::after(Duration::from_millis(65)).await;
+                let mid = cx
+                    .update(|cx| {
+                        let state = state.borrow();
+                        let p = state.live[&1].view.read(cx);
+                        let [_, _, width, height] = platform::rect(p.win);
+                        if edge == 2 { height } else { width }
+                    })
+                    .unwrap();
+                if platform::animations_enabled() {
+                    assert!((17..350).contains(&mid), "no intermediate frame: {mid}");
+                } else {
+                    assert_eq!(mid, if folded { 16 } else { 350 });
+                }
+                println!("edge={edge} folded={folded} intermediate extent={mid}");
+                Timer::after(Duration::from_millis(395)).await;
                 cx.update(|cx| {
                     let state = state.borrow();
                     let live = &state.live[&1];
@@ -97,8 +113,8 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
                                 (width, height),
                                 match (edge, folded) {
                                     (_, false) => (350, 350),
-                                    (2, true) => (168, 20),
-                                    _ => (20, 144),
+                                    (2, true) => (168, 16),
+                                    _ => (16, 144),
                                 }
                             );
                         })
