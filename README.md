@@ -6,6 +6,8 @@ SnowNote 是一款使用 Rust 和 GPUI 开发的桌面便签。
 
 Windows 与 macOS 现在共用编辑器、Markdown 预览、图片附件、自动保存与多窗口管理。macOS 版处于本地开发测试阶段，下方 1.0 发布说明适用于 Windows。
 
+[Phase 3.0 技术审计与任务清单](docs/phase-3/04-backlog.md)
+
 ### macOS 使用
 
 - 从菜单栏的雪花图标新建便签、打开 TXT、显示全部便签、选择强调色或退出。关闭最后一张便签后，菜单栏仍可使用。
