@@ -5,10 +5,6 @@ use std::borrow::Cow;
 // Each file contains the resting SVG, then 17 hover samples.
 const ICONS: &[(&str, &str)] = &[
     (
-        "badge-plus",
-        include_str!("../assets/kubai/solid-tint/badge-plus.frames"),
-    ),
-    (
         "file-input",
         include_str!("../assets/kubai/solid-tint/file-input.frames"),
     ),
@@ -60,15 +56,9 @@ impl AssetSource for ToolbarIcons {
             "tray-note" => Some(include_bytes!("../assets/kubai/outline/sticky-note.svg")),
             "tray-quit" => Some(include_bytes!("../assets/kubai/outline/log-out.svg")),
             "md-bold" => Some(include_bytes!("../assets/kubai/markdown/bold.svg")),
-            "md-italic" => Some(include_bytes!("../assets/kubai/markdown/italic.svg")),
-            "md-strike" => Some(include_bytes!("../assets/kubai/markdown/strikethrough.svg")),
-            "md-heading" => Some(include_bytes!("../assets/kubai/markdown/heading.svg")),
             "md-list" => Some(include_bytes!("../assets/kubai/markdown/list.svg")),
             "md-ordered" => Some(include_bytes!("../assets/kubai/markdown/list-ordered.svg")),
             "md-todo" => Some(include_bytes!("../assets/kubai/markdown/list-todo.svg")),
-            "md-quote" => Some(include_bytes!("../assets/kubai/markdown/quote.svg")),
-            "md-code" => Some(include_bytes!("../assets/kubai/markdown/code.svg")),
-            "md-rule" => Some(include_bytes!("../assets/kubai/markdown/rule.svg")),
             "md-image" => Some(include_bytes!("../assets/md-image.svg")),
             "md-checked" => Some(include_bytes!("../assets/kubai/markdown/checkbox.svg")),
             "md-unchecked" => Some(include_bytes!(

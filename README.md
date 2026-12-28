@@ -65,8 +65,6 @@ SnowNote 是一款使用 Rust 和 GPUI 开发的跨平台桌面便签。正文�
 
 Windows 与 macOS 共用富文本编辑器、待办勾选、图片附件、自动保存与多窗口管理。macOS 版处于本地开发测试阶段；下方“发布”和“构建”中的安装包说明适用于 Windows。
 
-[Phase 3.0 技术审计与任务清单](docs/phase-3/04-backlog.md) 记录的是富文本重写之前的审计；其中提到的“编辑/失焦预览”已被本文描述的所见即所得编辑器取代。
-
 ### macOS 使用
 
 - 从菜单栏的雪花图标新建便签、打开 TXT、显示全部便签、选择强调色或退出。关闭最后一张便签后，菜单栏仍可使用。
@@ -99,10 +97,10 @@ open target/SnowNote.app
 
 - `src/lib.rs` 导出存储、附件、文档模型和贴边判断。文档模型在 `src/richtext.rs`，是纯 Rust、无 GPUI 依赖的代码，负责 TXT 解析/序列化、块级编辑、加粗与链接、待办和图片插入，并带有独立单测。
 - 共享界面包括 `src/app.rs` 的应用调度、`src/view.rs` 的便签外壳、`src/view/rich.rs` 的自绘编辑器（排版、绘制、光标、选区、输入法桥接、撤销、快捷键）、`src/view/editor_body.rs` 的鼠标/键盘包装与图片元素、`src/view/toolbar.rs` 的工具栏和链接条。两个平台共用。
-- `src/platform/windows/` 封装 Win32 窗口、菜单、文件关联、剪贴板和提示；`src/platform/macos/` 管理 AppKit 窗口和菜单栏。调整窗口大小时应在 GPUI 更新回调释放后调用 AppKit，避免失焦时渲染尺寸滞后。`prototypes/macos/bundle.sh` 仍可构建本地原型包。
+- `src/platform/windows/` 封装 Win32 窗口、菜单、文件关联、剪贴板和提示；`src/platform/macos/` 管理 AppKit 窗口和菜单栏。调整窗口大小时应在 GPUI 更新回调释放后调用 AppKit，避免失焦时渲染尺寸滞后。
 - 存储层沿用 Windows 的 `%LOCALAPPDATA%\Snownote` 和整数形式的贴边字段。macOS 数据目录为 `~/Library/Application Support/SnowNote`。两端重命名均禁止覆盖已有目标文件。配置中的路径仍为本机路径。
 
-在两个平台运行 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets` 和 `cargo test --locked --all-targets`。测试使用临时目录。GitHub Actions 在 Windows 和 macOS 分别执行检查、测试和构建。图形交互仍需桌面回归。
+在两个平台运行 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets` 和 `cargo test --locked --all-targets`。测试使用临时目录。手动运行 GitHub Actions 中的 Desktop CI，可在 Windows 和 macOS 分别执行检查、测试和构建。图形交互仍需桌面回归。
 
 ## 发布
 
