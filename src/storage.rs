@@ -1,8 +1,12 @@
+mod files;
+pub use crate::platform_files::home;
+use crate::platform_files::move_file;
+pub use files::write;
+use files::write_new;
+
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::{self, Write},
-    os::windows::ffi::OsStrExt,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -101,23 +105,6 @@ fn manual_stem(value: &str) -> io::Result<&str> {
         ));
     }
     Ok(stem)
-}
-
-fn move_file(source: &Path, target: &Path) -> io::Result<()> {
-    if source == target {
-        return Ok(());
-    }
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
-    let target: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
-    // MoveFileW never replaces another file at the destination.
-    if unsafe {
-        windows_sys::Win32::Storage::FileSystem::MoveFileW(source.as_ptr(), target.as_ptr())
-    } == 0
-    {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 fn available_name(mut action: impl FnMut(usize) -> io::Result<PathBuf>) -> io::Result<PathBuf> {
@@ -363,46 +350,28 @@ impl Accent {
     }
 }
 
-impl gpui::Global for Accent {}
-pub fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("Snownote")
-}
-pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    filled_temp_file(path, bytes)?
-        .persist(path)
-        .map_err(|e| e.error)?;
-    Ok(())
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    filled_temp_file(path, bytes)?
-        .persist_noclobber(path)
-        .map_err(|e| e.error)?;
-    Ok(())
-}
-
-fn filled_temp_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
-    let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    f.write_all(bytes)?;
-    f.as_file().sync_all()?;
-    Ok(f)
-}
 impl Book {
     pub fn load() -> io::Result<Self> {
-        fs::create_dir_all(home())?;
-        match fs::read(home().join("notes.json")) {
+        Self::load_in(&home())
+    }
+    fn load_in(dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        match fs::read(dir.join("notes.json")) {
             Ok(v) => Ok(serde_json::from_slice(&v)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
     }
     pub fn save(&self) -> io::Result<()> {
-        write(
-            &home().join("notes.json"),
-            &serde_json::to_vec_pretty(self)?,
-        )
+        self.save_in(&home())
+    }
+    fn save_in(&self, dir: &Path) -> io::Result<()> {
+        write(&dir.join("notes.json"), &serde_json::to_vec_pretty(self)?)
     }
     pub fn create(&mut self, path: Option<PathBuf>) -> io::Result<u64> {
+        self.create_in(path, &home())
+    }
+    fn create_in(&mut self, path: Option<PathBuf>, dir: &Path) -> io::Result<u64> {
         if let Some(ref p) = path {
             let canonical = fs::canonicalize(p).ok();
             if let Some(n) = self.notes.iter().find(|n| {
@@ -416,11 +385,11 @@ impl Book {
             }
         }
         let mut id = self.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
-        while home().join(format!("{id}.txt")).exists() {
+        while dir.join(format!("{id}.txt")).exists() {
             id += 1
         }
         let pending_file = path.is_none();
-        let path = path.unwrap_or_else(|| home().join(format!("{id}.txt")));
+        let path = path.unwrap_or_else(|| dir.join(format!("{id}.txt")));
         self.notes.push(Note {
             id,
             path,
@@ -465,3 +434,5 @@ impl Format {
         out
     }
 }
+#[cfg(test)]
+mod tests;

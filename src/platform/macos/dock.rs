@@ -1,30 +1,22 @@
 // AppKit screen coordinates are logical points with a bottom-left origin.
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Edge {
-    Left,
-    Right,
-    Top,
-}
+pub use crate::docking::Edge;
+use crate::docking::{self, TAB_HEIGHT, TAB_WIDTH};
 
 pub fn snap(frame: NSRect, area: NSRect) -> Option<Edge> {
     let l = frame.origin.x - area.origin.x;
     let r = area.size.width - l - frame.size.width;
     let t = area.origin.y + area.size.height - frame.origin.y - frame.size.height;
-    [(t, Edge::Top), (l, Edge::Left), (r, Edge::Right)]
-        .into_iter()
-        .filter(|(gap, _)| *gap <= 12.)
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, edge)| edge)
+    docking::snap(l, r, t, None)
 }
 
 pub fn place(original: NSRect, area: NSRect, edge: Edge, folded: bool) -> NSRect {
     let mut size = original.size;
     if folded {
         size = match edge {
-            Edge::Top => NSSize::new(168., 20.),
-            _ => NSSize::new(20., 144.),
+            Edge::Top => NSSize::new(f64::from(TAB_WIDTH), 20.),
+            _ => NSSize::new(20., f64::from(TAB_HEIGHT)),
         };
     }
     let left = area.origin.x;
@@ -62,9 +54,15 @@ mod tests {
     fn strip_stays_inside_work_area() {
         let a = rect(0., 40., 1000., 760.);
         let w = rect(680., 400., 320., 240.);
-        assert_eq!(place(w, a, Edge::Right, true), rect(980., 496., 20., 144.));
+        assert_eq!(
+            place(w, a, Edge::Right, true),
+            rect(980., 496., 20., f64::from(TAB_HEIGHT))
+        );
         assert_eq!(place(w, a, Edge::Right, false), w);
-        assert_eq!(place(w, a, Edge::Top, true), rect(680., 780., 168., 20.));
+        assert_eq!(
+            place(w, a, Edge::Top, true),
+            rect(680., 780., f64::from(TAB_WIDTH), 20.)
+        );
     }
 }
 

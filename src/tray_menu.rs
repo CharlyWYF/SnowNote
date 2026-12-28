@@ -1,7 +1,7 @@
 use crate::{
     APP_NAME, Command,
     design::{self, Surface},
-    native,
+    platform,
     storage::Accent,
 };
 use gpui::prelude::FluentBuilder;
@@ -18,7 +18,7 @@ pub struct TrayMenu {
     notes: Vec<(u64, String)>,
     accent: Accent,
     page: Page,
-    columns: Option<native::TrayColumns>,
+    columns: Option<platform::TrayColumns>,
     focus: FocusHandle,
     was_active: bool,
 }
@@ -46,7 +46,9 @@ impl TrayMenu {
         cx.observe_window_activation(window, |menu, window, _| {
             if window.is_window_active() {
                 menu.was_active = true;
-            } else if menu.was_active && native::foreground_is_outside(native::hwnd(window)) {
+            } else if menu.was_active
+                && platform::foreground_is_outside(platform::window_ref(window))
+            {
                 window.remove_window();
             }
         })
@@ -70,7 +72,7 @@ impl TrayMenu {
             .max(self.page_height(Page::Accent))
     }
 
-    pub fn set_columns(&mut self, columns: native::TrayColumns, cx: &mut Context<Self>) {
+    pub fn set_columns(&mut self, columns: platform::TrayColumns, cx: &mut Context<Self>) {
         self.columns = Some(columns);
         cx.notify();
     }
@@ -84,7 +86,7 @@ impl TrayMenu {
         };
         self.page = page;
         let submenu = (page != Page::Main).then(|| self.page_height(page));
-        let hwnd = native::hwnd(window);
+        let window_ref = platform::window_ref(window);
         let weak = cx.weak_entity();
         // Commit the hit region just before the frame that paints the submenu.
         window.on_next_frame(move |_, cx| {
@@ -92,7 +94,7 @@ impl TrayMenu {
                 .update(cx, |menu, _| menu.page == page)
                 .unwrap_or(false)
             {
-                native::clip_tray_menu(hwnd, columns, submenu);
+                platform::clip_tray_menu(window_ref, columns, submenu);
             }
         });
         cx.notify();
@@ -159,7 +161,7 @@ impl TrayMenu {
         Self::row(id, label, Self::icon(icon, surface.muted), surface).on_click(
             move |_, window, _| {
                 window.remove_window();
-                native::send(command.clone());
+                platform::send(command.clone());
             },
         )
     }
@@ -284,7 +286,7 @@ impl TrayMenu {
                     )
                     .on_click(move |_, window, _| {
                         window.remove_window();
-                        native::send(Command::Show(id));
+                        platform::send(Command::Show(id));
                     })
                 }));
             }
@@ -296,7 +298,7 @@ impl TrayMenu {
                     }
                     row.on_click(move |_, window, _| {
                         window.remove_window();
-                        native::send(Command::Accent(color));
+                        platform::send(Command::Accent(color));
                     })
                 }));
             }
@@ -334,7 +336,7 @@ impl Render for TrayMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let surface = Surface::for_appearance(window.appearance());
-        let columns = self.columns.unwrap_or(native::TrayColumns {
+        let columns = self.columns.unwrap_or(platform::TrayColumns {
             main_width: Self::WIDTH,
             main_height: Self::MAIN_HEIGHT,
             ..Default::default()

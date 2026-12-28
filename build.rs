@@ -7,8 +7,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/snownote.rc");
     println!("cargo:rerun-if-changed=assets/snownote.ico");
-    let resource = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"))
-        .join("snownote.res");
+    let resource =
+        PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory")).join("snownote.res");
     let status = Command::new("rc.exe")
         .arg("/nologo")
         .arg("/fo")
@@ -16,6 +16,9 @@ fn main() {
         .arg("assets/snownote.rc")
         .status()
         .expect("Windows SDK resource compiler (rc.exe) must be on PATH");
-    assert!(status.success(), "could not compile SnowNote's icon resource");
+    assert!(
+        status.success(),
+        "could not compile SnowNote's icon resource"
+    );
     println!("cargo:rustc-link-arg-bin=SnowNote={}", resource.display());
 }

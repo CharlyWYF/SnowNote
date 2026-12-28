@@ -2,6 +2,30 @@
 
 SnowNote 1.0 是一款使用 Rust、GPUI 和 Win32 的 Windows x64 桌面便签。
 
+## 跨平台开发分支
+
+目前 Windows 入口运行完整应用，macOS 入口运行窗口交互原型。原型不读取或写入便签数据，尚未接入编辑器、图片和托盘便签列表。下方 1.0 发布与操作说明适用于 Windows。
+
+### macOS 开发
+
+在 Apple Silicon Mac 上安装 Rust stable 和 Xcode Command Line Tools。在仓库根目录执行以下命令。GPUI 0.2.2 在 macOS 上使用运行时 Metal 着色器编译。
+
+```sh
+cargo run --locked
+cargo run --locked -- --smoke
+```
+
+第一条命令启动原型。退出后运行第二条命令，在已登录的图形桌面检查菜单栏状态、置顶、三边折叠，以及 AppKit 窗口和 GPUI 渲染尺寸。出现 `SMOKE PASS` 后程序自行退出。手动回归时分别在便签有焦点和失焦时测试，鼠标经过旧窗口区域应保持折叠，移入窄条应直接显示完整内容。
+
+### 代码边界与验证
+
+- `src/lib.rs` 导出存储、附件、Markdown 格式操作和贴边判断。共享算法使用窗口到工作区边界的有符号距离，由各平台转换坐标。
+- `src/platform/windows/` 封装 Win32 窗口、菜单、文件关联、剪贴板和提示。现有应用调度在 `src/app.rs`，便签 UI 在 `src/view.rs` 与 `src/view/`，目前仅在 Windows 编译。
+- `src/platform/macos/` 管理 AppKit 窗口和菜单栏。调整窗口大小时应在 GPUI 更新回调释放后调用 AppKit，避免失焦时渲染尺寸滞后。`prototypes/macos/bundle.sh` 仍可构建本地原型包。
+- 存储层沿用 Windows 的 `%LOCALAPPDATA%\Snownote` 和整数形式的贴边字段。macOS 数据目录为 `~/Library/Application Support/SnowNote`。两端重命名均禁止覆盖已有目标文件。配置中的路径仍为本机路径。
+
+在两个平台运行 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets` 和 `cargo test --locked --all-targets`。测试使用临时目录。GitHub Actions 在 Windows 和 macOS 分别执行检查、测试和构建。图形交互仍需桌面回归。
+
 ## 发布
 
 在 [GitHub Releases](https://github.com/CharlyWYF/SnowNote/releases/latest) 下载 `SnowNoteSetup.exe` 安装包或 `SnowNote.exe` 绿色版。安装包支持覆盖更新，绿色版可直接运行。便签和设置保存在当前用户的数据目录。
