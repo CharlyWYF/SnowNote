@@ -280,7 +280,69 @@ fn watch(cx: &mut App) {
     .detach();
 }
 
-pub fn drag(key: WindowRef, resize: bool, cx: &mut App) {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Drag {
+    Move,
+    Left,
+    Right,
+    Bottom,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Drag {
+    fn frame(self, initial: NSRect, dx: f64, dy: f64) -> NSRect {
+        let mut f = initial;
+        match self {
+            Self::Move => {
+                f.origin.x += dx;
+                f.origin.y += dy;
+            }
+            Self::Left | Self::BottomLeft => {
+                f.size.width = (initial.size.width - dx).max(280.);
+                f.origin.x += initial.size.width - f.size.width;
+            }
+            Self::Right | Self::BottomRight => {
+                f.size.width = (initial.size.width + dx).max(280.);
+            }
+            Self::Bottom => {}
+        }
+        if matches!(self, Self::Bottom | Self::BottomLeft | Self::BottomRight) {
+            f.size.height = (initial.size.height - dy).max(180.);
+            f.origin.y += initial.size.height - f.size.height;
+        }
+        f
+    }
+}
+
+#[::core::prelude::v1::test]
+fn resize_anchors_opposite_edges() {
+    let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    let start = rect(-500., 100., 320., 240.);
+    assert_eq!(
+        Drag::Left.frame(start, -50., 20.),
+        rect(-550., 100., 370., 240.)
+    );
+    assert_eq!(
+        Drag::Right.frame(start, 50., 20.),
+        rect(-500., 100., 370., 240.)
+    );
+    assert_eq!(
+        Drag::Bottom.frame(start, -50., 20.),
+        rect(-500., 120., 320., 220.)
+    );
+    assert_eq!(
+        Drag::BottomLeft.frame(start, 90., 90.),
+        rect(-460., 160., 280., 180.)
+    );
+    assert_eq!(
+        Drag::BottomRight.frame(start, 50., -20.),
+        rect(-500., 80., 370., 260.)
+    );
+}
+
+pub fn drag(key: WindowRef, mode: Drag, cx: &mut App) {
+    let resize = mode != Drag::Move;
     if WINDOWS.with_borrow(|map| map.get(&key).is_none_or(|v| v.animating || v.moving)) {
         return;
     }
@@ -299,14 +361,11 @@ pub fn drag(key: WindowRef, resize: bool, cx: &mut App) {
             let (dx, dy) = (p.x - start.x, p.y - start.y);
             moved |= dx.abs().max(dy.abs()) >= 3.;
             if moved {
-                let mut f = initial;
+                let f = mode.frame(initial, dx, dy);
                 if resize {
-                    f.size.height = (initial.size.height - dy).max(180.);
-                    f.origin.y += initial.size.height - f.size.height;
-                    f.size.width = (initial.size.width + dx).max(280.);
                     w.setFrame_display(f, true);
                 } else {
-                    w.setFrameOrigin(NSPoint::new(initial.origin.x + dx, initial.origin.y + dy));
+                    w.setFrameOrigin(f.origin);
                 }
             }
             if NSEvent::pressedMouseButtons() & 1 == 0 {

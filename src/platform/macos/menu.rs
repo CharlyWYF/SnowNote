@@ -1,6 +1,6 @@
 use super::*;
-use objc2::{MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::NSMenuItem;
+use objc2::{AnyThread, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSImage, NSMenuItem};
 use objc2_foundation::NSObject;
 use std::fs::File;
 
@@ -124,7 +124,14 @@ pub fn tray(tx: async_channel::Sender<Command>) -> Option<TrayRef> {
     BUS.with_borrow_mut(|bus| *bus = Some(tx));
     let mtm = MainThreadMarker::new()?;
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(-1.);
-    item.button(mtm)?.setTitle(ns_string!("❄︎ SnowNote"));
+    let button = item.button(mtm)?;
+    let data =
+        objc2_foundation::NSData::with_bytes(include_bytes!("../../../assets/status-macos.svg"));
+    let icon = NSImage::initWithData(NSImage::alloc(), &data)?;
+    icon.setSize(NSSize::new(18., 18.));
+    icon.setTemplate(true);
+    icon.setAccessibilityDescription(Some(ns_string!("SnowNote")));
+    button.setImage(Some(&icon));
     // NSObject's designated initializer has no arguments.
     let target = unsafe { msg_send![SnowNoteMenuTarget::alloc(mtm), init] };
     Some(TrayRef { item, target })

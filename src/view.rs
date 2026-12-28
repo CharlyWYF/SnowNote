@@ -339,7 +339,7 @@ impl Render for Panel {
                                 #[cfg(windows)]
                                 platform::begin_note_drag(panel.win);
                                 #[cfg(target_os = "macos")]
-                                platform::drag(panel.win, false, cx);
+                                platform::drag(panel.win, platform::Drag::Move, cx);
                             }
                         }),
                     )
@@ -652,7 +652,7 @@ impl Render for Panel {
                         #[cfg(windows)]
                         platform::resize(platform::window_ref(w));
                         #[cfg(target_os = "macos")]
-                        platform::drag(platform::window_ref(w), true, _cx);
+                        platform::drag(platform::window_ref(w), platform::Drag::Bottom, _cx);
                     }),
             )
             .children(self.text_menu.as_ref().map(|menu| {
@@ -700,7 +700,50 @@ impl Render for Panel {
         } else {
             content
         };
-        surface.child(content).into_any_element()
+        let surface = surface.child(content);
+        #[cfg(target_os = "macos")]
+        let surface = if !self.folded && self.dock_surface.is_none() {
+            use platform::Drag;
+            let handle = |mode, cursor| {
+                div().absolute().occlude().cursor(cursor).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, w, cx| {
+                        cx.stop_propagation();
+                        platform::drag(platform::window_ref(w), mode, cx);
+                    },
+                )
+            };
+            surface
+                .child(
+                    handle(Drag::Left, CursorStyle::ResizeLeftRight)
+                        .left_0()
+                        .top_0()
+                        .bottom(px(10.))
+                        .w(px(5.)),
+                )
+                .child(
+                    handle(Drag::Right, CursorStyle::ResizeLeftRight)
+                        .right_0()
+                        .top_0()
+                        .bottom(px(10.))
+                        .w(px(5.)),
+                )
+                .child(
+                    handle(Drag::BottomLeft, CursorStyle::ResizeUpRightDownLeft)
+                        .left_0()
+                        .bottom_0()
+                        .size(px(10.)),
+                )
+                .child(
+                    handle(Drag::BottomRight, CursorStyle::ResizeUpLeftDownRight)
+                        .right_0()
+                        .bottom_0()
+                        .size(px(10.)),
+                )
+        } else {
+            surface
+        };
+        surface.into_any_element()
     }
 }
 
