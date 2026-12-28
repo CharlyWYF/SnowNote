@@ -7,6 +7,9 @@ use std::{
 };
 
 pub fn home() -> PathBuf {
+    if let Some(dir) = SMOKE_DIR.get() {
+        return dir.clone();
+    }
     env::home_dir()
         .expect("macOS home directory")
         .join("Library/Application Support/SnowNote")
@@ -24,4 +27,11 @@ pub(crate) fn move_file(source: &Path, target: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+static SMOKE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn set_smoke_directory(dir: &Path) {
+    assert!(SMOKE_DIR.set(dir.to_owned()).is_ok());
 }

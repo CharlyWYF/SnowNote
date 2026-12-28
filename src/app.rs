@@ -1,11 +1,15 @@
-use crate::{attachments, icons, markdown, platform, storage, tray_menu, view};
+#[cfg(target_os = "macos")]
+mod smoke;
+#[cfg(windows)]
+use crate::tray_menu::{self, TrayMenu};
+use crate::{attachments, icons, markdown, platform, storage, view};
 use gpui::*;
 use gpui_component::{Root, Theme, ThemeMode};
+#[cfg(windows)]
 use platform::shell_files;
 use platform::{error, send};
 use std::{collections::HashMap, time::Duration};
 use storage::{Accent, Book, Format, PaperColor};
-use tray_menu::TrayMenu;
 use view::Panel;
 
 pub(crate) const APP_NAME: &str = "SnowNote";
@@ -31,13 +35,14 @@ pub(crate) enum Command {
     Changed(u64),
     PointerEntered(u64),
     PointerLeft(u64),
+    #[cfg(windows)]
     Blur(u64),
+    #[cfg(windows)]
     TrayMenu(i32, i32),
     RevealNotes,
     RevealFinished,
     Dragged(u64, [i32; 4]),
     Resized(u64, [i32; 4]),
-    Display(u64),
     Layout(u64),
     Accent(Accent),
     Menu,
@@ -51,6 +56,7 @@ struct AppState {
     book: Book,
     live: HashMap<u64, Live>,
     tray: platform::TrayRef,
+    #[cfg(windows)]
     tray_menu: Option<WindowHandle<tray_menu::TrayMenu>>,
     reveal: Option<Task<()>>,
 }
@@ -79,6 +85,7 @@ impl AppState {
         }
     }
 
+    #[cfg(windows)]
     fn open_tray_menu(&mut self, x: i32, y: i32, cx: &mut App) {
         if let Some(previous) = self.tray_menu.take() {
             let _ = previous.update(cx, |_, window, _| window.remove_window());
@@ -159,12 +166,16 @@ impl AppState {
     }
 
     fn persist(&self) {
+        #[cfg(target_os = "macos")]
+        platform::update_menu(&self.tray, &self.book);
         if let Err(e) = self.book.save() {
             error(e)
         }
     }
     fn show(&mut self, id: u64, restoring: bool, cx: &mut App) {
         if let Some(l) = self.live.get(&id) {
+            #[cfg(target_os = "macos")]
+            cx.activate(true);
             let _ = l.window.update(cx, |_, w, cx| {
                 l.view.update(cx, |v, cx| {
                     v.unfold(false, cx);
@@ -203,11 +214,21 @@ impl AppState {
             window_background: WindowBackgroundAppearance::Transparent,
             focus: false,
             show: false,
+            #[cfg(target_os = "macos")]
+            is_movable: false,
+            #[cfg(target_os = "macos")]
+            is_resizable: false,
             window_min_size: Some(size(px(1.), px(1.))),
             ..Default::default()
         };
         let result = cx.open_window(opts, |w, cx| {
             let panel = cx.new(|cx| Panel::new(note, text, fmt, restoring, w, cx));
+            #[cfg(target_os = "macos")]
+            w.observe(&panel, cx, |_, window, _| {
+                window.refresh();
+                platform::redraw(window);
+            })
+            .detach();
             entity = Some(panel.clone());
             cx.new(|cx| Root::new(panel, w, cx))
         });
@@ -221,6 +242,10 @@ impl AppState {
                     },
                 );
                 send(Command::Layout(id));
+                #[cfg(target_os = "macos")]
+                if !restoring && !platform::testing() {
+                    send(Command::Focus(id));
+                }
             }
             Err(e) => {
                 n.visible = false;
@@ -254,6 +279,8 @@ impl AppState {
                 }
             }
             let l = self.live.remove(&id).unwrap();
+            #[cfg(target_os = "macos")]
+            platform::unbind(l.view.read(cx).win);
             let _ = l.window.update(cx, |_, w, _| w.remove_window());
         }
         true
@@ -375,6 +402,8 @@ impl AppState {
             }
             Command::OpenPath(path) => self.open_note(Some(path), true, cx),
             Command::Focus(id) => {
+                #[cfg(target_os = "macos")]
+                cx.activate(true);
                 if let Some(live) = self.live.get(&id) {
                     let _ = live
                         .window
@@ -402,9 +431,14 @@ impl AppState {
                     error(e);
                     return;
                 }
+                #[cfg(target_os = "macos")]
+                if platform::testing() {
+                    smoke::verify_quit();
+                }
                 for id in ids {
                     self.close(id, true, cx);
                 }
+                #[cfg(windows)]
                 platform::shutdown(self.tray);
                 cx.quit();
                 return;
@@ -429,11 +463,13 @@ impl AppState {
                 self.sync(id, cx)
             }
             Command::Menu => (),
+            #[cfg(windows)]
             Command::TrayMenu(x, y) => {
                 self.open_tray_menu(x, y, cx);
                 return;
             }
             Command::RevealNotes => {
+                #[cfg(windows)]
                 if let Some(menu) = self.tray_menu.take() {
                     let _ = menu.update(cx, |_, window, _| window.remove_window());
                 }
@@ -521,6 +557,7 @@ impl AppState {
                 }
                 return;
             }
+            #[cfg(windows)]
             Command::Blur(id) => {
                 if let Some(l) = self.live.get(&id) {
                     let _ = l.window.update(cx, |_, window, cx| {
@@ -562,7 +599,7 @@ impl AppState {
                 });
                 self.sync(id, cx);
             }
-            Command::Layout(id) | Command::Display(id) => {
+            Command::Layout(id) => {
                 let Some(l) = self.live.get(&id) else { return };
                 l.view.update(cx, |v, cx| v.layout(cx));
                 self.sync(id, cx);
@@ -573,25 +610,28 @@ impl AppState {
 }
 // GPUI on Windows quits when its last HWND is destroyed. Keep a tiny host
 // without any note data so all editor windows can be released.
+#[cfg(windows)]
 struct TrayHost;
+#[cfg(windows)]
 impl Render for TrayHost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
 }
-pub(crate) fn run() {
+#[cfg(windows)]
+fn windows_paths() -> Option<Vec<std::path::PathBuf>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--register-txt" {
         if shell_files::register().is_err() {
             std::process::exit(1);
         }
-        return;
+        return None;
     }
     if args.len() == 2 && args[0] == "--close-for-upgrade" {
         if shell_files::close_for_upgrade(std::path::Path::new(&args[1])).is_err() {
             std::process::exit(1);
         }
-        return;
+        return None;
     }
     let paths = match args
         .into_iter()
@@ -601,7 +641,7 @@ pub(crate) fn run() {
         Ok(paths) => paths,
         Err(e) => {
             error(e);
-            return;
+            return None;
         }
     };
     if let Some(path) = paths.iter().find(|path| !shell_files::is_txt(path)) {
@@ -609,7 +649,7 @@ pub(crate) fn run() {
             "只能通过打开方式打开 TXT 文件。\n{}",
             path.display()
         ));
-        return;
+        return None;
     }
     match platform::single_instance() {
         Ok(true) => {}
@@ -619,25 +659,40 @@ pub(crate) fn run() {
             } else if !shell_files::forward(&paths) {
                 error("无法把 TXT 文件交给正在运行的 SnowNote。");
             }
-            return;
+            return None;
         }
         Err(e) => {
             error(format!("无法创建会话锁。\n{e}"));
-            return;
+            return None;
         }
     }
     if let Err(e) = shell_files::register() {
         error(format!("无法注册 TXT 打开方式。\n{e}"));
     }
+    Some(paths)
+}
+
+pub(crate) fn run() {
+    #[cfg(windows)]
+    let Some(paths) = windows_paths() else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    let Some((paths, session)) = platform::start() else {
+        return;
+    };
     Application::new()
         .with_assets(icons::ToolbarIcons)
         .run(move |cx| {
             gpui_component::init(cx);
+            #[cfg(target_os = "macos")]
+            platform::configure(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             Theme::global_mut(cx).background = transparent_black();
             Theme::global_mut(cx).foreground = rgb(PaperColor::FOREGROUND).into();
             Theme::global_mut(cx).muted_foreground = rgb(PaperColor::MUTED_FOREGROUND).into();
             markdown::init();
+            #[cfg(windows)]
             if let Err(e) = cx.open_window(
                 WindowOptions {
                     show: false,
@@ -672,11 +727,12 @@ pub(crate) fn run() {
                 cx.quit();
                 return;
             };
-            let mut state = AppState {
+            let state = AppState {
                 picking: false,
                 book,
                 live: HashMap::new(),
                 tray,
+                #[cfg(windows)]
                 tray_menu: None,
                 reveal: None,
             };
@@ -693,9 +749,43 @@ pub(crate) fn run() {
                 send(Command::OpenPath(path));
             }
             send(Command::Menu);
+            #[cfg(target_os = "macos")]
+            let state = {
+                let shared = std::rc::Rc::new(std::cell::RefCell::new(state));
+                if session.testing() {
+                    smoke::run(shared.clone(), cx);
+                }
+                let quit = shared.clone();
+                cx.on_app_quit(move |cx| {
+                    if let Ok(mut state) = quit.try_borrow_mut() {
+                        for id in state.live.keys().copied().collect::<Vec<_>>() {
+                            state.live[&id].view.update(cx, |v, cx| {
+                                v.commit_rename(true, cx);
+                                v.flush(cx);
+                            });
+                            state.sync(id, cx);
+                        }
+                        state.persist();
+                    }
+                    async {}
+                })
+                .detach();
+                shared
+            };
+            #[cfg(windows)]
+            let mut state = state;
             cx.spawn(async move |cx| {
+                #[cfg(target_os = "macos")]
+                let _session = session;
                 while let Ok(c) = rx.recv().await {
-                    if cx.update(|cx| state.handle(c, cx)).is_err() {
+                    if cx
+                        .update(|cx| {
+                            #[cfg(target_os = "macos")]
+                            let mut state = state.borrow_mut();
+                            state.handle(c, cx)
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }

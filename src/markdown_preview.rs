@@ -206,7 +206,7 @@ impl Preview {
         let ratio = image::image_dimensions(path)
             .ok()
             .and_then(|(width, height)| {
-                (width > 0 && height > 0).then(|| width as f32 / height as f32)
+                (width > 0 && height > 0).then_some(width as f32 / height as f32)
             });
         ratios.insert(path.to_owned(), ratio);
         ratio
@@ -324,59 +324,58 @@ impl Renderer<'_> {
                     .into_any_element()
             }
             Node::Paragraph(paragraph) => {
-                if paragraph.children.len() == 1 {
-                    if let Some((url, alt)) = self.image_parts(&paragraph.children[0]) {
-                        if let Some(path) = local_image(self.path, url) {
-                            let open = self.image_click.clone();
-                            let menu = self.image_click.clone();
-                            let open_path = path.clone();
-                            let menu_path = path.clone();
-                            let offset =
-                                node.position().map_or(0, |position| position.start.offset);
-                            let max_height = 164.;
-                            let mut frame = div()
-                                .id(("preview-image", offset))
-                                .relative()
-                                .w_full()
-                                .max_h(px(max_height))
-                                .mx_auto()
-                                .min_w_0()
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .rounded_md()
-                                .cursor_pointer();
-                            if let Some(ratio) = self.preview.image_ratio(&path) {
-                                frame = frame.max_w(px(max_height * ratio));
-                                frame.style().aspect_ratio = Some(ratio);
-                            } else {
-                                frame = frame.h(px(max_height));
-                            }
-                            return frame
-                                .child(
-                                    img(path)
-                                        .absolute()
-                                        .inset_0()
-                                        .size_full()
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                                .on_click(move |event, window, cx| {
-                                    if event.standard_click() {
-                                        cx.stop_propagation();
-                                        open(&open_path, None, window, cx);
-                                    }
-                                })
-                                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                if paragraph.children.len() == 1
+                    && let Some((url, alt)) = self.image_parts(&paragraph.children[0])
+                {
+                    if let Some(path) = local_image(self.path, url) {
+                        let open = self.image_click.clone();
+                        let menu = self.image_click.clone();
+                        let open_path = path.clone();
+                        let menu_path = path.clone();
+                        let offset = node.position().map_or(0, |position| position.start.offset);
+                        let max_height = 164.;
+                        let mut frame = div()
+                            .id(("preview-image", offset))
+                            .relative()
+                            .w_full()
+                            .max_h(px(max_height))
+                            .mx_auto()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .rounded_md()
+                            .cursor_pointer();
+                        if let Some(ratio) = self.preview.image_ratio(&path) {
+                            frame = frame.max_w(px(max_height * ratio));
+                            frame.style().aspect_ratio = Some(ratio);
+                        } else {
+                            frame = frame.h(px(max_height));
+                        }
+                        return frame
+                            .child(
+                                img(path)
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .on_click(move |event, window, cx| {
+                                if event.standard_click() {
                                     cx.stop_propagation();
-                                    menu(&menu_path, Some(event.position), window, cx);
-                                })
-                                .into_any_element();
-                        }
-                        if !web_link(url) && alt.is_empty() {
-                            return div()
-                                .text_color(rgb(self.paper.muted()))
-                                .child("图片")
-                                .into_any_element();
-                        }
+                                    open(&open_path, None, window, cx);
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                cx.stop_propagation();
+                                menu(&menu_path, Some(event.position), window, cx);
+                            })
+                            .into_any_element();
+                    }
+                    if !web_link(url) && alt.is_empty() {
+                        return div()
+                            .text_color(rgb(self.paper.muted()))
+                            .child("图片")
+                            .into_any_element();
                     }
                 }
                 self.paragraph(node, &paragraph.children)
@@ -732,10 +731,10 @@ impl Renderer<'_> {
                 out.spans.push((rendered, mapped));
             }
         }
-        if let Some(url) = url {
-            if out.text.len() > start {
-                out.links.push((start..out.text.len(), url.to_owned()));
-            }
+        if let Some(url) = url
+            && out.text.len() > start
+        {
+            out.links.push((start..out.text.len(), url.to_owned()));
         }
     }
 }

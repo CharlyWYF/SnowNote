@@ -41,7 +41,10 @@ impl Panel {
             .chars()
             .count();
         self.editing = true;
-        self.editor_entry = Some(position);
+        #[cfg(windows)]
+        {
+            self.editor_entry = Some(position);
+        }
         self.editor_scroll_anchor = None;
         self.reading = ReadingSelection::default();
         self.sync_editor_colors(cx);

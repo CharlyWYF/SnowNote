@@ -44,6 +44,11 @@ impl Panel {
             );
             return true;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(bytes) = platform::clipboard_tiff_as_png() {
+            self.insert_images(vec![ImageInput::Bytes(bytes)], None, window, cx);
+            return true;
+        }
         if let Some(clipboard) = cx.read_from_clipboard() {
             let images: Vec<_> = clipboard
                 .into_entries()

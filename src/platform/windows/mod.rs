@@ -289,7 +289,7 @@ unsafe extern "system" fn moves(
             send(Command::Resized(id as u64, rect(WindowRef(h as isize))));
         }
         if msg == WM_DISPLAYCHANGE {
-            send(Command::Display(id as u64))
+            send(Command::Layout(id as u64))
         }
         if matches!(msg, WM_MOUSELEAVE | WM_NCMOUSELEAVE)
             && pointer_is_outside(WindowRef(h as isize))

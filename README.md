@@ -1,10 +1,18 @@
 # SnowNote
 
-SnowNote 1.0 是一款使用 Rust、GPUI 和 Win32 的 Windows x64 桌面便签。
+SnowNote 是一款使用 Rust 和 GPUI 开发的桌面便签。
 
 ## 跨平台开发分支
 
-目前 Windows 入口运行完整应用，macOS 入口运行窗口交互原型。原型不读取或写入便签数据，尚未接入编辑器、图片和托盘便签列表。下方 1.0 发布与操作说明适用于 Windows。
+Windows 与 macOS 现在共用编辑器、Markdown 预览、图片附件、自动保存与多窗口管理。macOS 版处于本地开发测试阶段，下方 1.0 发布说明适用于 Windows。
+
+### macOS 使用
+
+- 从菜单栏的雪花图标新建便签、打开 TXT、显示全部便签、选择强调色或退出。关闭最后一张便签后，菜单栏仍可使用。
+- 点击正文编辑，切换窗口后显示 Markdown 预览。停止输入约半秒后自动保存。将图片拖入正文，或使用编辑工具栏插入图片。
+- 拖动标题区域贴靠屏幕左、右或上边缘。移入窄条展开，移出便签收起。双击标题可以重命名，拖动底部可调整大小。
+- 应用获得焦点时可以使用 ⌘N、⌘O、⌘Q。关闭已保存的便签不会删除文件，可通过「打开 TXT…」重新打开。
+- 新便签保存到 `~/Library/Application Support/SnowNote/`。**打开已有 TXT 会自动写回原文件，测试时建议使用副本。** 图片保存在 TXT 同级的 `SnowNote-images` 目录。
 
 ### macOS 开发
 
@@ -15,12 +23,21 @@ cargo run --locked
 cargo run --locked -- --smoke
 ```
 
-第一条命令启动原型。退出后运行第二条命令，在已登录的图形桌面检查菜单栏状态、置顶、三边折叠，以及 AppKit 窗口和 GPUI 渲染尺寸。出现 `SMOKE PASS` 后程序自行退出。手动回归时分别在便签有焦点和失焦时测试，鼠标经过旧窗口区域应保持折叠，移入窄条应直接显示完整内容。
+第一条命令启动应用。第二条命令在临时目录中运行双窗口自检，覆盖菜单新建、编辑、自动保存、预览、恢复、贴边尺寸、图片导出和退出前保存。出现 `SMOKE PASS` 后自行退出。自检需要已登录的图形桌面。
+
+用以下命令构建和运行本地开发包。生成的应用使用本机临时签名，未经过 Developer ID 签名或公证。
+
+```sh
+./packaging/macos/bundle.sh
+open target/SnowNote.app
+```
+
+手动回归时分别在便签有焦点和失焦时测试，鼠标经过旧窗口区域应保持折叠，移入窄条应直接显示完整内容。
 
 ### 代码边界与验证
 
 - `src/lib.rs` 导出存储、附件、Markdown 格式操作和贴边判断。共享算法使用窗口到工作区边界的有符号距离，由各平台转换坐标。
-- `src/platform/windows/` 封装 Win32 窗口、菜单、文件关联、剪贴板和提示。现有应用调度在 `src/app.rs`，便签 UI 在 `src/view.rs` 与 `src/view/`，目前仅在 Windows 编译。
+- `src/platform/windows/` 封装 Win32 窗口、菜单、文件关联、剪贴板和提示。现有应用调度在 `src/app.rs`，便签 UI 在 `src/view.rs` 与 `src/view/`，两个平台共用。
 - `src/platform/macos/` 管理 AppKit 窗口和菜单栏。调整窗口大小时应在 GPUI 更新回调释放后调用 AppKit，避免失焦时渲染尺寸滞后。`prototypes/macos/bundle.sh` 仍可构建本地原型包。
 - 存储层沿用 Windows 的 `%LOCALAPPDATA%\Snownote` 和整数形式的贴边字段。macOS 数据目录为 `~/Library/Application Support/SnowNote`。两端重命名均禁止覆盖已有目标文件。配置中的路径仍为本机路径。
 

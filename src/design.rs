@@ -6,8 +6,11 @@ use std::time::Duration;
 pub const PAPER_RADIUS: f32 = 15.;
 pub const POPUP_RADIUS: f32 = 11.;
 pub const CONTROL_RADIUS: f32 = 7.;
+#[cfg(windows)]
 pub const TOOLTIP_RADIUS: f32 = 7.;
+#[cfg(windows)]
 pub const TOOLTIP_WINDOW_GAP: f32 = 18.;
+#[cfg(windows)]
 pub const TOOLTIP_POINTER_GAP: f32 = 30.;
 pub const TOOLBAR_BUTTON: f32 = 27.;
 pub const TOOLBAR_ICON: f32 = 16.;
@@ -20,7 +23,9 @@ pub const COLOR_PICKER_BORDER: u32 = 0xc8ced7;
 pub const DOCK_FRAME_INTERVAL: Duration = Duration::from_millis(8);
 pub const DOCK_OPEN_DURATION: Duration = Duration::from_millis(331);
 pub const DOCK_CLOSE_DURATION: Duration = Duration::from_millis(291);
+#[cfg(windows)]
 pub const DOCK_REBOUND_DISTANCE: f32 = 55.;
+#[cfg(windows)]
 pub const DOCK_EDGE_REBOUND_DISTANCE: f32 = 27.;
 
 pub fn placeholder_color(paper: PaperColor) -> Hsla {
@@ -40,6 +45,7 @@ pub fn paper_surface(paper: PaperColor, opacity: f32) -> Div {
         }))
 }
 
+#[cfg(windows)]
 pub fn dock_easing(progress: f32) -> f32 {
     let sample = |t: f32, first: f32, second: f32| {
         let rest = 1. - t;
@@ -61,6 +67,7 @@ pub fn dock_easing(progress: f32) -> f32 {
 pub struct Surface {
     pub background: u32,
     pub foreground: u32,
+    #[cfg(windows)]
     pub muted: u32,
     pub border: u32,
     pub hover: u32,
@@ -72,6 +79,7 @@ impl Surface {
         Self::for_light(paper.is_light())
     }
 
+    #[cfg(windows)]
     pub fn for_appearance(appearance: WindowAppearance) -> Self {
         Self::for_light(matches!(
             appearance,
@@ -84,6 +92,7 @@ impl Surface {
             Self {
                 background: 0xfaf9f6,
                 foreground: 0x272c35,
+                #[cfg(windows)]
                 muted: 0x535e6c,
                 border: 0xd6d9de,
                 hover: 0xe9edf4,
@@ -93,6 +102,7 @@ impl Surface {
             Self {
                 background: 0x242831,
                 foreground: 0xf0f2f7,
+                #[cfg(windows)]
                 muted: 0xb4bfd0,
                 border: 0x414955,
                 hover: 0x353d4a,

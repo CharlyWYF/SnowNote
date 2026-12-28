@@ -67,6 +67,7 @@ pub struct Panel {
     reading_scroll: ScrollHandle,
     reading_anchor: Option<(usize, Pixels)>,
     restoring_reading: bool,
+    #[cfg(windows)]
     editor_entry: Option<Point<Pixels>>,
     editor_scroll_anchor: Option<(Pixels, Pixels)>,
     text_menu: Option<TextMenu>,
@@ -100,18 +101,21 @@ impl Panel {
         let win = platform::window_ref(w);
         let id = note.id;
         platform::bind(win, id);
+        // AppKit works in logical points. Only Win32 expects physical pixels.
+        #[cfg(windows)]
+        let side = (DEFAULT_NOTE_SIDE * w.scale_factor()).round() as i32;
+        #[cfg(target_os = "macos")]
+        let side = DEFAULT_NOTE_SIDE as i32;
         if let Some(saved) = note.rect.as_mut() {
             // Older builds could persist the collapsed bounds after a move.
             // Recover the default size when the original bounds were lost.
             if note.edge != 0 && (saved[2] <= 32 || saved[3] <= 100) {
-                let side = (DEFAULT_NOTE_SIDE * w.scale_factor()).round() as i32;
                 saved[2] = if saved[2] < 200 { side } else { saved[2] };
                 saved[3] = if saved[3] < 150 { side } else { saved[3] };
             }
         } else {
             // A newly created hidden HWND can still report Windows' default
             // rectangle. Store the intended bounds before the first layout.
-            let side = (DEFAULT_NOTE_SIDE * w.scale_factor()).round() as i32;
             let [left, top, width, height] = platform::work_area(win);
             let d = ((id - 1) % 7) as i32 * 22;
             note.rect = Some([
@@ -180,7 +184,7 @@ impl Panel {
             send(Command::Close(id));
             false
         });
-        let folded = note.edge != 0 && !restoring;
+        let folded = note.edge != 0 && (!restoring || cfg!(target_os = "macos"));
         Self {
             note,
             win,
@@ -191,6 +195,7 @@ impl Panel {
             reading_scroll: ScrollHandle::new(),
             reading_anchor: None,
             restoring_reading: false,
+            #[cfg(windows)]
             editor_entry: None,
             editor_scroll_anchor: None,
             text_menu: None,
@@ -331,7 +336,10 @@ impl Render for Panel {
                             if event.click_count == 2 && !panel.folded {
                                 panel.begin_rename(window, cx);
                             } else if event.click_count == 1 {
+                                #[cfg(windows)]
                                 platform::begin_note_drag(panel.win);
+                                #[cfg(target_os = "macos")]
+                                platform::drag(panel.win, false, cx);
                             }
                         }),
                     )
@@ -372,6 +380,7 @@ impl Render for Panel {
             ))
             .child(self.button("close", "circle-x", false, cx));
         let content = if self.editing {
+            #[cfg(windows)]
             if let Some(position) = self.editor_entry.take() {
                 let panel = cx.weak_entity();
                 w.on_next_frame(move |w, cx| {
@@ -639,8 +648,11 @@ impl Render for Panel {
                     .h(px(if show_markdown_toolbar { 3. } else { 6. }))
                     .w_full()
                     .cursor(CursorStyle::ResizeUpDown)
-                    .on_mouse_down(MouseButton::Left, |_, w, _| {
-                        platform::resize(platform::window_ref(w))
+                    .on_mouse_down(MouseButton::Left, |_, w, _cx| {
+                        #[cfg(windows)]
+                        platform::resize(platform::window_ref(w));
+                        #[cfg(target_os = "macos")]
+                        platform::drag(platform::window_ref(w), true, _cx);
                     }),
             )
             .children(self.text_menu.as_ref().map(|menu| {
@@ -661,5 +673,18 @@ impl Render for Panel {
                 .with_priority(1)
             }));
         surface.child(content).into_any_element()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Panel {
+    pub(crate) fn smoke_edit(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.edit_at(point(px(20.), px(60.)), w, cx);
+        self.input
+            .update(cx, |input, cx| input.set_value(text.to_owned(), w, cx));
+    }
+
+    pub(crate) fn smoke_preview(&self, text: &str, cx: &App) -> bool {
+        !self.editing && self.preview.is_some() && self.input.read(cx).value().as_ref() == text
     }
 }

@@ -436,3 +436,5 @@ impl Format {
 }
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "macos")]
+pub use crate::platform_files::set_smoke_directory;

@@ -1,330 +1,288 @@
 mod dock;
+mod menu;
+mod pasteboard;
+use crate::{Command, design::Surface, storage::Note};
 use dock::{Edge, place, snap};
-use gpui::{prelude::*, *};
-use objc2::{MainThreadMarker, rc::Retained, sel};
+use gpui::*;
+pub use menu::*;
+use objc2::{MainThreadMarker, Message, rc::Retained, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSFloatingWindowLevel, NSMenu,
     NSNormalWindowLevel, NSStatusBar, NSStatusItem, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, ns_string};
+use objc2_foundation::{NSSize, NSString};
+pub use pasteboard::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::Duration;
+use std::{cell::RefCell, collections::HashMap, path::PathBuf};
 
-fn appkit(window: &Window) -> Retained<NSWindow> {
+fn gpui_view(window: &Window) -> Retained<NSView> {
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw()
     else {
         unreachable!()
     };
     // GPUI lends its NSView for the lifetime of the handle. Resolve it on
-    // the main thread and keep only the retained window, never the raw view.
+    // the main thread and retain the NSView before releasing the borrow.
     MainThreadMarker::new().unwrap();
     let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-    view.window().expect("GPUI view attached")
+    view.retain()
 }
 
-fn status_menu(window: &NSWindow, mtm: MainThreadMarker) -> Retained<NSStatusItem> {
-    let item = NSStatusBar::systemStatusBar().statusItemWithLength(-1.);
-    item.button(mtm).unwrap().setTitle(ns_string!("❄︎ Snow"));
-    let menu = NSMenu::new(mtm);
-    let show = unsafe {
-        menu.addItemWithTitle_action_keyEquivalent(
-            ns_string!("显示 SnowNote"),
-            Some(sel!(makeKeyAndOrderFront:)),
-            ns_string!(""),
-        )
-    };
-    // The note owns both the menu and the target window. Each selector
-    // accepts the menu's sender parameter.
-    unsafe {
-        show.setTarget(Some(window));
-        menu.addItemWithTitle_action_keyEquivalent(
-            ns_string!("退出原型"),
-            Some(sel!(terminate:)),
-            ns_string!("q"),
-        );
-    }
-    item.setMenu(Some(&menu));
-    item
+pub fn redraw(window: &Window) {
+    gpui_view(window).setNeedsDisplay(true);
 }
 
-struct Note {
-    _status: Retained<NSStatusItem>,
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct WindowRef(usize);
+struct Native {
     win: Retained<NSWindow>,
-    docked: Option<(Edge, NSRect)>,
+    id: u64,
     folded: bool,
-    pinned: bool,
-    dragging: bool,
-    hover_task: Option<Task<()>>,
-    last_render: Option<(bool, Size<Pixels>)>,
+    watching: bool,
+    inside: bool,
+    revealed: bool,
+    moving: bool,
+}
+thread_local! {
+    static WINDOWS: RefCell<HashMap<WindowRef,Native>> = RefCell::new(HashMap::new());
+    static BUS: RefCell<Option<async_channel::Sender<Command>>> = const {RefCell::new(None)};
 }
 
-impl Note {
-    fn layout(&mut self, folded: bool, cx: &mut Context<Self>) {
-        let Some((edge, original)) = self.docked else {
-            return;
-        };
-        let Some(screen) = self.win.screen() else {
-            return;
-        };
-        let frame = place(original, screen.visibleFrame(), edge, folded);
-        self.folded = folded;
-        // Let GPUI release its app borrow before AppKit synchronously
-        // calls back into GPUI to resize the Metal drawable and viewport.
-        let win = self.win.clone();
-        cx.spawn(async move |_, _| {
-            win.setFrame_display(frame, true);
-        })
-        .detach();
-        cx.notify();
-    }
-
-    // Resize outside GPUI mouse dispatch so synchronous AppKit resize
-    // callbacks can update the GPUI viewport even when the window isn't key.
-    fn watch_hover(&mut self, cx: &mut Context<Self>) {
-        let win = self.win.clone();
-        let mut inside = dock::contains(win.frame(), NSEvent::mouseLocation());
-        self.hover_task = Some(cx.spawn(async move |weak, cx| {
-            loop {
-                Timer::after(Duration::from_millis(40)).await;
-                let now_inside = dock::contains(win.frame(), NSEvent::mouseLocation());
-                if now_inside == inside {
-                    continue;
-                }
-                inside = now_inside;
-                if weak
-                    .update(cx, |note, cx| {
-                        if note.folded == inside {
-                            note.layout(!inside, cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-    }
-
-    fn drag(&mut self, cx: &mut Context<Self>) {
-        if self.dragging || self.folded {
-            return;
-        }
-        self.hover_task = None;
-        self.docked = None;
-        self.dragging = true;
-        let start = NSEvent::mouseLocation();
-        let origin = self.win.frame().origin;
-        cx.spawn(async move |weak, cx| {
-            loop {
-                Timer::after(Duration::from_millis(12)).await;
-                let active = weak.update(cx, |note, cx| {
-                    let p = NSEvent::mouseLocation();
-                    note.win.setFrameOrigin(NSPoint::new(
-                        origin.x + p.x - start.x,
-                        origin.y + p.y - start.y,
-                    ));
-                    if NSEvent::pressedMouseButtons() & 1 != 0 {
-                        return true;
-                    }
-                    note.dragging = false;
-                    let frame = note.win.frame();
-                    if let Some(screen) = note.win.screen()
-                        && let Some(edge) = snap(frame, screen.visibleFrame())
-                    {
-                        note.docked = Some((edge, frame));
-                        note.layout(true, cx);
-                        note.watch_hover(cx);
-                    }
-                    cx.notify();
-                    false
-                });
-                if !matches!(active, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-}
-
-impl Render for Note {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.last_render = Some((self.folded, window.viewport_size()));
-        let root = div()
-            .id("paper")
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(0xffefb8))
-            .text_color(rgb(0x42351c))
-            .rounded_lg()
-            .overflow_hidden();
-        if self.folded {
-            return root.justify_center().items_center().child("✳");
-        }
-        root.p_4()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .child(
-                        div()
-                            .flex_1()
-                            .cursor_move()
-                            .child("❄︎  SnowNote   ·   拖动此处")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|note, _, _, cx| note.drag(cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("pin")
-                            .cursor_pointer()
-                            .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .bg(rgb(if self.pinned { 0xf5cf65 } else { 0xf8e4a6 }))
-                            .child(if self.pinned { "已置顶" } else { "置顶" })
-                            .on_click(cx.listener(|note, _, _, cx| {
-                                note.pinned = !note.pinned;
-                                note.win.setLevel(if note.pinned {
-                                    NSFloatingWindowLevel
-                                } else {
-                                    NSNormalWindowLevel
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("quit")
-                            .cursor_pointer()
-                            .px_1()
-                            .child("×")
-                            .on_click(|_, _, cx| cx.quit()),
-                    ),
-            )
-            .child(div().h_px().bg(rgb(0xe3cd8c)))
-            .child(div().text_xl().child("试试贴边收起"))
-            .child(
-                div()
-                    .text_sm()
-                    .child("拖动顶部到屏幕左侧、右侧或上方。松开后，将鼠标移到窄条上展开。"),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x786434))
-                    .child(if self.docked.is_some() {
-                        "已贴边  ·  拖离边缘即可解除"
-                    } else {
-                        "macOS  /  Phase 0   ·   仅演示窗口交互"
-                    }),
-            )
-    }
-}
-
-pub(crate) fn run() {
-    Application::new().run(|cx| {
-        let mtm = MainThreadMarker::new().unwrap();
-        NSApplication::sharedApplication(mtm)
-            .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        let bounds = Bounds::centered(None, size(px(332.), px(232.)), cx);
-        let testing = std::env::args().any(|a| a == "--smoke");
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                focus: !testing,
-                titlebar: None,
-                is_movable: false,
-                is_resizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            move |window, cx| {
-                let win = appkit(window);
-                let status = status_menu(&win, mtm);
-                cx.new(|cx| {
-                    if testing {
-                        smoke(cx);
-                    }
-                    Note {
-                        win,
-                        _status: status,
-                        docked: None,
-                        dragging: false,
-                        hover_task: None,
-                        last_render: None,
-                        pinned: false,
-                        folded: false,
-                    }
-                })
-            },
-        )
-        .unwrap();
-        if !testing {
-            cx.activate(true);
+pub fn send(cmd: Command) {
+    BUS.with_borrow(|tx| {
+        if let Some(tx) = tx {
+            let _ = tx.try_send(cmd);
         }
     });
 }
+pub fn window_ref(window: &Window) -> WindowRef {
+    let win = gpui_view(window).window().expect("GPUI view attached");
+    let key = WindowRef(Retained::as_ptr(&win) as usize);
+    WINDOWS.with_borrow_mut(|map| {
+        map.entry(key).or_insert_with(|| Native {
+            win,
+            id: 0,
+            folded: false,
+            watching: false,
+            inside: false,
+            revealed: false,
+            moving: false,
+        });
+    });
+    key
+}
+pub fn bind(key: WindowRef, id: u64) {
+    WINDOWS.with_borrow_mut(|map| map.get_mut(&key).unwrap().id = id);
+}
+pub fn unbind(key: WindowRef) {
+    WINDOWS.with_borrow_mut(|map| map.remove(&key));
+}
+fn window(key: WindowRef) -> Option<Retained<NSWindow>> {
+    WINDOWS.with_borrow(|map| map.get(&key).map(|v| v.win.clone()))
+}
+fn frame([x, y, w, h]: [i32; 4]) -> NSRect {
+    NSRect::new(
+        NSPoint::new(x.into(), y.into()),
+        NSSize::new(w.into(), h.into()),
+    )
+}
+fn bounds(f: NSRect) -> [i32; 4] {
+    [f.origin.x, f.origin.y, f.size.width, f.size.height].map(|n| n.round() as i32)
+}
+pub fn rect(key: WindowRef) -> [i32; 4] {
+    window(key).map_or([0, 0, 350, 350], |w| bounds(w.frame()))
+}
+fn work(f: NSRect) -> NSRect {
+    use objc2_app_kit::NSScreen;
+    let screens = NSScreen::screens(MainThreadMarker::new().unwrap());
+    let mut best = None;
+    let mut overlap = -1.;
+    for screen in screens.iter() {
+        let a = screen.visibleFrame();
+        let dx =
+            (a.origin.x + a.size.width).min(f.origin.x + f.size.width) - a.origin.x.max(f.origin.x);
+        let dy = (a.origin.y + a.size.height).min(f.origin.y + f.size.height)
+            - a.origin.y.max(f.origin.y);
+        let area = dx.max(0.) * dy.max(0.);
+        if area > overlap {
+            best = Some(a);
+            overlap = area;
+        }
+    }
+    best.unwrap_or(f)
+}
+pub fn work_area(key: WindowRef) -> [i32; 4] {
+    bounds(work(frame(rect(key))))
+}
+pub fn pointer_is_outside(key: WindowRef) -> bool {
+    WINDOWS.with_borrow(|map| {
+        map.get(&key)
+            .is_none_or(|v| !v.moving && !dock::contains(v.win.frame(), NSEvent::mouseLocation()))
+    })
+}
+pub fn snap_after_drag(n: &mut Note, r: [i32; 4]) {
+    let f = frame(r);
+    n.edge = snap(f, work(f)).map_or(0, |e| e as i32);
+    n.rect = Some(r);
+}
+pub struct Placement(NSRect);
+pub fn placement(n: &Note, key: WindowRef, fold: bool) -> Placement {
+    let mut f = frame(n.rect.unwrap_or_else(|| rect(key)));
+    let area = work(f);
+    f.size.width = f.size.width.clamp(280., area.size.width.max(280.));
+    f.size.height = f.size.height.clamp(180., area.size.height.max(180.));
+    if let Some(edge) = Edge::from_saved(n.edge) {
+        return Placement(place(f, area, edge, fold));
+    }
+    f.origin.x = f.origin.x.clamp(
+        area.origin.x,
+        area.origin.x + (area.size.width - f.size.width).max(0.),
+    );
+    f.origin.y = f.origin.y.clamp(
+        area.origin.y,
+        area.origin.y + (area.size.height - f.size.height).max(0.),
+    );
+    Placement(f)
+}
+fn level(w: &NSWindow, top: bool) {
+    w.setLevel(if top {
+        NSFloatingWindowLevel
+    } else {
+        NSNormalWindowLevel
+    });
+}
+impl Placement {
+    pub fn apply(
+        &self,
+        n: &Note,
+        key: WindowRef,
+        folded: bool,
+        _start: [i32; 4],
+        _progress: f32,
+    ) -> Option<Bounds<Pixels>> {
+        let w = window(key)?;
+        // Called by Panel's foreground task outside the GPUI app borrow.
+        w.setFrame_display(self.0, true);
+        if !w.isVisible() && !w.isMiniaturized() {
+            w.orderFront(None);
+        }
+        let revealed = WINDOWS.with_borrow_mut(|map| {
+            let Some(v) = map.get_mut(&key) else {
+                return false;
+            };
+            v.folded = folded;
+            v.watching = n.edge != 0;
+            v.inside = dock::contains(self.0, NSEvent::mouseLocation());
+            v.revealed
+        });
+        level(&w, folded || n.pin || revealed);
+        folded.then(|| {
+            Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(self.0.size.width as f32), px(self.0.size.height as f32)),
+            )
+        })
+    }
+}
+pub fn set_tray_reveal(key: WindowRef, on: bool, pin: bool) {
+    WINDOWS.with_borrow_mut(|map| {
+        if let Some(v) = map.get_mut(&key) {
+            v.revealed = on;
+        }
+    });
+    if let Some(w) = window(key) {
+        level(&w, on || pin);
+        if on {
+            w.orderFrontRegardless();
+        }
+    }
+}
+pub fn animations_enabled() -> bool {
+    !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+pub fn hide_tooltip(key: WindowRef) {
+    if let Some(view) = window(key).and_then(|w| w.contentView()) {
+        view.setToolTip(None);
+    }
+}
+pub fn show_tooltip(key: WindowRef, label: &str, _surface: Surface) {
+    if let Some(view) = window(key).and_then(|w| w.contentView()) {
+        view.setToolTip(Some(&NSString::from_str(label)));
+    }
+}
+pub use show_tooltip as show_tooltip_above_pointer;
 
-fn smoke(cx: &mut Context<Note>) {
-    cx.spawn(async move |weak, cx| {
-        Timer::after(Duration::from_millis(600)).await;
-        let initial = weak
-            .update(cx, |note, _| {
-                assert!(note.win.isVisible());
-                assert!(note._status.isVisible());
-                assert!(!note.win.isOpaque());
-                note.win.setLevel(NSFloatingWindowLevel);
-                assert_eq!(note.win.level(), NSFloatingWindowLevel);
-                note.win.setLevel(NSNormalWindowLevel);
-                assert_eq!(note.win.level(), NSNormalWindowLevel);
-                println!("Visible transparent window, status item and level changes OK");
-                note.win.frame()
-            })
-            .unwrap();
-        for edge in [Edge::Left, Edge::Right, Edge::Top] {
-            for folded in [true, false] {
-                weak.update(cx, |note, cx| {
-                    note.docked = Some((edge, initial));
-                    note.last_render = None;
-                    note.layout(folded, cx);
-                })
-                .unwrap();
-                Timer::after(Duration::from_millis(250)).await;
-                weak.update(cx, |note, _| {
-                    let actual = note.win.frame();
-                    let expected = place(
-                        initial,
-                        note.win.screen().unwrap().visibleFrame(),
-                        edge,
-                        folded,
-                    );
-                    println!("{edge:?} folded={folded}: {actual:?}");
-                    assert_eq!(actual, expected);
-                    let frame = note.win.frame();
-                    let expected = size(px(frame.size.width as f32), px(frame.size.height as f32));
-                    println!(
-                        "key={} rendered={:?}",
-                        note.win.isKeyWindow(),
-                        note.last_render
-                    );
-                    assert_eq!(note.last_render, Some((folded, expected)));
-                })
-                .unwrap();
+fn watch(cx: &mut App) {
+    cx.spawn(async move |_| {
+        loop {
+            let active = WINDOWS.with_borrow_mut(|map| {
+                let mut active = false;
+                for v in map.values_mut().filter(|v| v.watching && !v.moving) {
+                    active = true;
+                    let inside = dock::contains(v.win.frame(), NSEvent::mouseLocation());
+                    if v.inside != inside {
+                        v.inside = inside;
+                        if inside && v.folded {
+                            send(Command::Hover(v.id));
+                        } else if inside {
+                            send(Command::PointerEntered(v.id));
+                        } else if !v.folded {
+                            send(Command::PointerLeft(v.id));
+                        }
+                    }
+                }
+                active
+            });
+            Timer::after(Duration::from_millis(if active { 40 } else { 200 })).await;
+        }
+    })
+    .detach();
+}
+
+pub fn drag(key: WindowRef, resize: bool, cx: &mut App) {
+    let Some(w) = window(key) else { return };
+    let initial = w.frame();
+    let start = NSEvent::mouseLocation();
+    WINDOWS.with_borrow_mut(|map| map.get_mut(&key).unwrap().moving = true);
+    cx.spawn(async move |_| {
+        let mut moved = false;
+        loop {
+            Timer::after(Duration::from_millis(12)).await;
+            if window(key).is_none() {
+                return;
+            }
+            let p = NSEvent::mouseLocation();
+            let (dx, dy) = (p.x - start.x, p.y - start.y);
+            moved |= dx.abs().max(dy.abs()) >= 3.;
+            if moved {
+                let mut f = initial;
+                if resize {
+                    f.size.height = (initial.size.height - dy).max(180.);
+                    f.origin.y += initial.size.height - f.size.height;
+                    f.size.width = (initial.size.width + dx).max(280.);
+                    w.setFrame_display(f, true);
+                } else {
+                    w.setFrameOrigin(NSPoint::new(initial.origin.x + dx, initial.origin.y + dy));
+                }
+            }
+            if NSEvent::pressedMouseButtons() & 1 == 0 {
+                break;
             }
         }
-        weak.update(cx, |_, cx| {
-            println!("SMOKE PASS");
-            cx.quit();
-        })
-        .unwrap();
+        WINDOWS.with_borrow_mut(|map| {
+            if let Some(v) = map.get_mut(&key) {
+                v.moving = false;
+                if moved {
+                    let r = bounds(w.frame());
+                    send(if resize {
+                        Command::Resized(v.id, r)
+                    } else {
+                        Command::Dragged(v.id, r)
+                    });
+                }
+            }
+        });
     })
     .detach();
 }
