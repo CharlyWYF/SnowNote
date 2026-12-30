@@ -5,6 +5,14 @@ use std::borrow::Cow;
 // Each file contains the resting SVG, then 17 hover samples.
 const ICONS: &[(&str, &str)] = &[
     (
+        "folder-output",
+        include_str!("../assets/kubai/solid-tint/folder-output.frames"),
+    ),
+    (
+        "menu",
+        include_str!("../assets/kubai/solid-tint/menu.frames"),
+    ),
+    (
         "file-input",
         include_str!("../assets/kubai/solid-tint/file-input.frames"),
     ),

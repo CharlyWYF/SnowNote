@@ -1,8 +1,198 @@
 use super::*;
 use crate::theme;
+use gpui::prelude::FluentBuilder;
 use snownote::richtext::BlockKind;
 
 impl Panel {
+    pub(super) fn file_menu_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let paper = self.note.paper;
+        let frame = self
+            .icon_hover
+            .filter(|(key, _)| *key == "menu")
+            .map_or(0, |(_, frame)| frame);
+        let color = if frame == 0 && self.file_menu == FileMenu::Closed {
+            design::toolbar_icon_color(paper)
+        } else {
+            paper.accent_color(design::INTERACTION_BLUE)
+        };
+        design::icon_button(
+            "file-menu",
+            px(design::TOOLBAR_BUTTON),
+            px(design::TOOLBAR_ICON),
+            format!("menu/{frame}"),
+            rgb(color),
+        )
+        .flex_shrink_0()
+        .opacity(self.alpha)
+        .on_hover(cx.listener(|panel, inside: &bool, _, cx| {
+            panel.file_menu_trigger_hovered = *inside;
+            panel.hover_icon("menu", "file menu", *inside, cx);
+            if *inside {
+                if panel.folded || panel.color_picker_open || panel.text_menu.is_some() {
+                    return;
+                }
+                panel.file_menu_dismiss = None;
+                if panel.file_menu == FileMenu::Closed {
+                    panel.file_menu = FileMenu::Hovered;
+                    panel.animate_file_menu(1., cx);
+                }
+            } else {
+                panel.dismiss_hovered_file_menu(cx);
+            }
+        }))
+        .on_click(cx.listener(|panel, _, _, cx| {
+            if panel.folded {
+                return;
+            }
+            if panel.file_menu == FileMenu::Clicked {
+                panel.close_file_menu(cx);
+            } else {
+                panel.file_menu_dismiss = None;
+                let was_closed = panel.file_menu == FileMenu::Closed;
+                panel.file_menu = FileMenu::Clicked;
+                if was_closed {
+                    panel.animate_file_menu(1., cx);
+                }
+            }
+        }))
+    }
+
+    pub(super) fn file_menu_overlay(&self, cx: &mut Context<Self>) -> Div {
+        let progress = self.file_menu_progress;
+        let interactive = self.file_menu != FileMenu::Closed;
+        // A slight overshoot near the resting position gives the row a soft
+        // bounce on entry and a small anticipation on exit.
+        let offset = 8. * progress + 5. * progress * (std::f32::consts::PI * progress).sin();
+        let label_color = rgb(self.note.paper.foreground());
+        div()
+            .absolute()
+            .top(px(TITLE_BAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .child(
+                div()
+                    .id("file-menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .rounded_b(px(design::PAPER_RADIUS))
+                    .bg(rgba(0x00000052))
+                    .opacity(progress)
+                    .when(interactive, |backdrop| {
+                        backdrop.occlude().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|panel, _, _, cx| {
+                                cx.stop_propagation();
+                                panel.close_file_menu(cx);
+                            }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("file-menu-actions")
+                    .absolute()
+                    .top(px(offset))
+                    .left_1()
+                    .flex()
+                    .gap_2()
+                    .p_1()
+                    .opacity(progress)
+                    .when(interactive, |row| {
+                        row.occlude()
+                            .on_hover(cx.listener(|panel, inside: &bool, _, cx| {
+                                panel.file_menu_actions_hovered = *inside;
+                                if *inside {
+                                    panel.file_menu_dismiss = None;
+                                } else {
+                                    panel.dismiss_hovered_file_menu(cx);
+                                }
+                            }))
+                    })
+                    .children(
+                        [
+                            ("new", "circle-plus", "新建"),
+                            ("open", "file-input", "打开"),
+                            ("save", "file-down", "导出"),
+                            ("location", "folder-output", "文件位置"),
+                        ]
+                        .into_iter()
+                        .map(|(key, icon, label)| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(10.))
+                                .line_height(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(label_color)
+                                .child(self.button(key, icon, false, cx))
+                                .child(label)
+                        }),
+                    ),
+            )
+    }
+
+    fn animate_file_menu(&mut self, target: f32, cx: &mut Context<Self>) {
+        self.file_menu_animation = None;
+        let from = self.file_menu_progress;
+        if from == target || !platform::animations_enabled() {
+            self.file_menu_progress = target;
+            cx.notify();
+            return;
+        }
+        let duration = if target > from { 240. } else { 180. };
+        self.file_menu_animation = Some(cx.spawn(async move |panel, cx| {
+            let started = Instant::now();
+            loop {
+                Timer::after(Duration::from_millis(8)).await;
+                let time = (started.elapsed().as_secs_f32() * 1000. / duration).min(1.);
+                let eased = time * time * (3. - 2. * time);
+                if panel
+                    .update(cx, |panel, cx| {
+                        panel.file_menu_progress = from + (target - from) * eased;
+                        cx.notify();
+                    })
+                    .is_err()
+                    || time == 1.
+                {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn dismiss_hovered_file_menu(&mut self, cx: &mut Context<Self>) {
+        if self.file_menu == FileMenu::Hovered
+            && !self.file_menu_trigger_hovered
+            && !self.file_menu_actions_hovered
+        {
+            self.file_menu_dismiss = Some(cx.spawn(async move |panel, cx| {
+                Timer::after(Duration::from_millis(160)).await;
+                let _ = panel.update(cx, |panel, cx| panel.close_file_menu(cx));
+            }));
+        }
+    }
+
+    pub(super) fn close_file_menu(&mut self, cx: &mut Context<Self>) {
+        self.file_menu_dismiss = None;
+        if self.file_menu != FileMenu::Closed {
+            self.file_menu = FileMenu::Closed;
+            self.file_menu_actions_hovered = false;
+            if self
+                .icon_hover
+                .is_some_and(|(key, _)| matches!(key, "new" | "open" | "save" | "location"))
+            {
+                self.icon_hover = None;
+                self.icon_motion = None;
+                platform::hide_tooltip(self.win);
+            }
+            self.animate_file_menu(0., cx);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn toolbar_icon_button(
         &self,
@@ -19,7 +209,7 @@ impl Panel {
         let color = if hovered || active {
             rgb(paper.accent_color(design::INTERACTION_BLUE))
         } else {
-            rgb(paper.foreground())
+            rgb(design::toolbar_icon_color(paper))
         };
         design::icon_button(key, size, px(15.), icon, color)
             .bg(if active {

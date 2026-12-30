@@ -19,7 +19,6 @@ use gpui_component::{
     Theme,
     input::{Input, InputEvent, InputState},
     menu::{PopupMenu, PopupMenuItem},
-    popover::Popover,
     scroll::{Scrollbar, ScrollbarShow},
 };
 use rich::{RichEditor, RichEditorEvent};
@@ -34,6 +33,15 @@ pub const DEFAULT_NOTE_SIDE: f32 = 350.;
 /// window feel stalled. Keep the previous wrap width while the window is being
 /// resized and reflow once the size has been quiet for a moment.
 const WIDTH_SETTLE_MS: u64 = 90;
+
+const TITLE_BAR_HEIGHT: f32 = 34.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileMenu {
+    Closed,
+    Hovered,
+    Clicked,
+}
 
 struct RenameEditor {
     input: Entity<InputState>,
@@ -75,7 +83,15 @@ pub struct Panel {
     fade: Option<Task<()>>,
     icon_hover: Option<(&'static str, usize)>,
     icon_motion: Option<Task<()>>,
+    file_menu: FileMenu,
+    file_menu_trigger_hovered: bool,
+    file_menu_actions_hovered: bool,
+    file_menu_dismiss: Option<Task<()>>,
+    file_menu_progress: f32,
+    file_menu_animation: Option<Task<()>>,
     pub(crate) color_picker_open: bool,
+    palette_focus: FocusHandle,
+    palette_transition: Option<palette::PaletteTransition>,
     opacity_dragging: bool,
     layout_pending: bool,
     animate_layout: bool,
@@ -212,7 +228,15 @@ impl Panel {
             fade: None,
             icon_hover: None,
             icon_motion: None,
+            file_menu: FileMenu::Closed,
+            file_menu_trigger_hovered: false,
+            file_menu_actions_hovered: false,
+            file_menu_dismiss: None,
+            file_menu_progress: 0.,
+            file_menu_animation: None,
             color_picker_open: false,
+            palette_focus: cx.focus_handle(),
+            palette_transition: None,
             opacity_dragging: false,
             layout_pending: false,
             animate_layout: false,
@@ -246,9 +270,10 @@ impl Panel {
         if platform::pointer_is_outside(self.win) {
             self.fade_to(false, cx);
         }
+        self.close_file_menu(cx);
         self.commit_rename(true, cx);
         if self.color_picker_open || self.text_menu.is_some() {
-            self.color_picker_open = false;
+            self.set_color_picker_open(false, cx);
             self.text_menu = None;
             cx.notify();
         }
@@ -270,7 +295,7 @@ impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let paper = self.note.paper;
         let opacity = f32::from(self.note.opacity_percent()) / 100.;
-        let background = design::paper_surface(paper, 1.).absolute();
+        let background = design::paper_surface(paper, opacity).absolute();
         let background = if let Some(surface) = self.dock_surface {
             background
                 .left(surface.left())
@@ -284,7 +309,6 @@ impl Render for Panel {
             .id("paper-surface")
             .relative()
             .size_full()
-            .opacity(opacity)
             .on_drag_move(
                 cx.listener(|panel, event: &DragMoveEvent<ExternalPaths>, _, cx| {
                     if panel.folded
@@ -329,6 +353,7 @@ impl Render for Panel {
                     .flex_1()
                     .min_w_0()
                     .px_1()
+                    .opacity(opacity)
                     .flex()
                     .justify_center()
                     .capture_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
@@ -392,28 +417,25 @@ impl Render for Panel {
                             .text_center()
                             .text_size(px(12.))
                             .font_weight(FontWeight::BOLD)
-                            .opacity(self.alpha)
+                            .opacity(self.alpha * opacity)
                             .child(filename),
                     )
                     .into_any_element()
             };
-        let mut bar = div()
+        let bar = div()
             .flex()
             .items_center()
-            .h(px(34.))
+            .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
             .px_1()
-            .child(self.button("new", "circle-plus", false, cx))
-            .child(self.button("open", "file-input", false, cx))
-            .child(self.button("save", "file-down", false, cx))
-            .child(title_field);
-        bar = bar
+            .child(self.file_menu_button(cx))
             .child(
                 div()
-                    .w(px(27.))
+                    .w(px(design::TOOLBAR_BUTTON))
                     .flex_shrink_0()
-                    .child(self.paper_color_picker(cx)),
+                    .child(self.paper_color_picker(w, cx)),
             )
+            .child(title_field)
             .child(self.button(
                 "pin",
                 if self.note.pin { "pin-fill" } else { "pin-off" },
@@ -460,6 +482,7 @@ impl Render for Panel {
 
         let editor_area = div()
             .id("note-text-area")
+            .opacity(opacity)
             .relative()
             .flex_1()
             .min_h_0()
@@ -531,7 +554,10 @@ impl Render for Panel {
                     )
             }));
 
-        let link_strip = self.link_input.as_ref().map(|_| self.link_strip(w, cx));
+        let link_strip = self
+            .link_input
+            .as_ref()
+            .map(|_| self.link_strip(w, cx).opacity(opacity));
         let show_toolbar = !self.folded
             && w.is_window_active()
             && self.editor.read(cx).focus_handle().is_focused(w)
@@ -540,7 +566,8 @@ impl Render for Panel {
             && !self.color_picker_open
             && self.text_menu.is_none()
             && self.alpha > 0.;
-        let toolbar = show_toolbar.then(|| self.editor_toolbar(w, cx).opacity(self.alpha));
+        let toolbar =
+            show_toolbar.then(|| self.editor_toolbar(w, cx).opacity(self.alpha * opacity));
 
         let content = div()
             .id("paper")
@@ -551,15 +578,31 @@ impl Render for Panel {
             .text_color(rgb(paper.foreground()))
             .text_size(px(15.))
             .line_height(px(24.))
-            .on_hover(cx.listener(|v, inside: &bool, _, cx| {
+            .on_hover(cx.listener(|v, inside: &bool, window, cx| {
                 if !v.folded {
                     if *inside {
                         v.fade_to(true, cx);
-                    } else if platform::pointer_is_outside(v.win) {
+                    } else if (v.file_menu == FileMenu::Closed
+                        || !Bounds::new(Point::default(), window.viewport_size())
+                            .contains(&window.mouse_position()))
+                        && platform::pointer_is_outside(v.win)
+                    {
                         v.fade_to(false, cx);
                         if v.note.edge != 0 {
                             send(Command::PointerLeft(v.note.id));
                         }
+                    }
+                }
+            }))
+            .capture_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    if panel.color_picker_open {
+                        panel.set_color_picker_open(false, cx);
+                        panel.focus_editor(window, cx);
+                        cx.stop_propagation();
+                    } else if panel.file_menu != FileMenu::Closed {
+                        panel.close_file_menu(cx);
+                        cx.stop_propagation();
                     }
                 }
             }))
@@ -569,6 +612,7 @@ impl Render for Panel {
                     .mx_2()
                     .truncate()
                     .text_size(px(11.))
+                    .opacity(opacity)
                     .text_color(rgb(paper.accent_color(design::DANGER_HOVER)))
                     .child(message)
             }))
@@ -592,12 +636,17 @@ impl Render for Panel {
                         platform::drag(platform::window_ref(w), platform::Drag::Bottom, _cx);
                     }),
             )
+            .children(
+                (!self.folded && self.file_menu_progress > 0.)
+                    .then(|| self.file_menu_overlay(cx).opacity(opacity)),
+            )
             .children(self.text_menu.as_ref().map(|menu| {
                 deferred(
                     anchored().child(
                         div()
                             .w(w.viewport_size().width)
                             .h(w.viewport_size().height)
+                            .opacity(opacity)
                             .occlude()
                             .child(
                                 anchored()
@@ -693,6 +742,17 @@ impl Panel {
 
     pub(crate) fn smoke_text(&self, cx: &App) -> String {
         self.editor.read(cx).smoke_text()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn smoke_file_menu_open(&self) -> bool {
+        self.file_menu != FileMenu::Closed
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn smoke_icon_hovered(&self, key: &str) -> bool {
+        self.icon_hover
+            .is_some_and(|(hovered, frame)| hovered == key && frame > 0)
     }
 
     pub(crate) fn smoke_type(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {

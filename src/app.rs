@@ -30,6 +30,7 @@ pub(crate) enum Command {
     Close(u64),
     Quit,
     SaveAs(u64),
+    RevealFileLocation(u64),
     Picked(Option<u64>, Option<std::path::PathBuf>),
     Hover(u64),
     Changed(u64),
@@ -287,6 +288,25 @@ impl AppState {
     }
     fn handle(&mut self, c: Command, cx: &mut App) {
         match c {
+            Command::RevealFileLocation(id) => {
+                let Some(live) = self.live.get(&id) else {
+                    return;
+                };
+                let Some((path, pending_file)) = live.view.update(cx, |panel, cx| {
+                    panel
+                        .flush(cx)
+                        .then(|| (panel.note.path.clone(), panel.note.pending_file))
+                }) else {
+                    return;
+                };
+                self.sync(id, cx);
+                cx.spawn(async move |_| {
+                    if let Err(err) = platform::reveal_file_location(&path, pending_file) {
+                        error(format!("无法打开便签文件位置。\n{err}"));
+                    }
+                })
+                .detach();
+            }
             Command::OpenImage(path) => {
                 cx.spawn(async move |_| {
                     if let Err(err) = platform::open_image(&path) {

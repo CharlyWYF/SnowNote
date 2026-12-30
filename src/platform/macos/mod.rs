@@ -389,6 +389,44 @@ pub fn drag(key: WindowRef, mode: Drag, cx: &mut App) {
     .detach();
 }
 
+pub(crate) fn smoke_mouse_events(
+    window: &Window,
+    events: Vec<gpui::PlatformInput>,
+) -> impl FnOnce() + use<> {
+    use objc2_app_kit::{NSEventModifierFlags, NSEventType};
+
+    let view = gpui_view(window);
+    let win = view.window().expect("attached GPUI view");
+    let height = window.viewport_size().height;
+    move || {
+        for event in events {
+            let (kind, position, clicks) = match event {
+                gpui::PlatformInput::MouseMove(event) => {
+                    (NSEventType::MouseMoved, event.position, 0)
+                }
+                gpui::PlatformInput::MouseDown(event) => {
+                    (NSEventType::LeftMouseDown, event.position, 1)
+                }
+                gpui::PlatformInput::MouseUp(event) => {
+                    (NSEventType::LeftMouseUp, event.position, 1)
+                }
+                _ => unreachable!(),
+            };
+            let location = NSPoint::new(position.x.into(), (height - position.y).into());
+            let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                kind, location, NSEventModifierFlags::empty(), 0., win.windowNumber(), None, 0, clicks, 0.,
+            )
+            .expect("synthetic mouse event");
+            match kind {
+                NSEventType::MouseMoved => view.mouseMoved(&event),
+                NSEventType::LeftMouseDown => view.mouseDown(&event),
+                NSEventType::LeftMouseUp => view.mouseUp(&event),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
 pub(crate) fn check_input_route(window: &Window) {
     let view = gpui_view(window);
     let win = view.window().expect("attached GPUI view");

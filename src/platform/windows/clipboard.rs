@@ -5,6 +5,10 @@ pub fn clipboard_has_image() -> bool {
 }
 
 pub fn open_image(path: &std::path::Path) -> std::io::Result<()> {
+    open_with_shell(path).map_err(|_| std::io::Error::other("Windows 无法用默认应用打开此图片。"))
+}
+
+fn open_with_shell(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let path: Vec<u16> = path
         .as_os_str()
@@ -22,7 +26,33 @@ pub fn open_image(path: &std::path::Path) -> std::io::Result<()> {
         )
     };
     if result as isize <= 32 {
-        return Err(std::io::Error::other("Windows 无法用默认应用打开此图片。"));
+        return Err(std::io::Error::other("资源管理器无法打开此位置"));
+    }
+    Ok(())
+}
+
+pub(crate) fn reveal_in_file_manager(
+    path: &std::path::Path,
+    select_file: bool,
+) -> std::io::Result<()> {
+    if !select_file {
+        return open_with_shell(path);
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // GPUI initializes OLE on the UI thread, which invokes this shell action.
+    unsafe {
+        let item = ILCreateFromPathW(path.as_ptr());
+        if item.is_null() {
+            return Err(std::io::Error::other("资源管理器找不到此文件"));
+        }
+        let result = SHOpenFolderAndSelectItems(item, 0, null(), 0);
+        ILFree(item);
+        if result < 0 {
+            return Err(std::io::Error::other(format!(
+                "资源管理器无法定位文件 ({result:#x})"
+            )));
+        }
     }
     Ok(())
 }

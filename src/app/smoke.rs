@@ -36,6 +36,116 @@ pub(super) fn run(state: Rc<RefCell<AppState>>, cx: &mut App) {
             assert_eq!(std::fs::read_to_string(&n.path).unwrap(), text);
         }
         println!("Two GPUI editors autosaved distinct UTF-8 files");
+        let move_pointer = |x, y| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                ..Default::default()
+            })
+        };
+        let click = |x, y| {
+            let position = point(px(x), px(y));
+            [
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+            ]
+        };
+        let send_mouse = |cx: &mut AsyncApp, events| {
+            let send_events = cx
+                .update(|cx| {
+                    let state = state.borrow();
+                    state.live[&2]
+                        .window
+                        .update(cx, |_, window, _| {
+                            platform::smoke_mouse_events(window, events)
+                        })
+                        .unwrap()
+                })
+                .unwrap();
+            send_events();
+        };
+        send_mouse(cx, vec![move_pointer(200., 100.)]);
+        Timer::after(Duration::from_millis(120)).await;
+        for (step, (events, wait_ms, expected_open)) in [
+            (vec![move_pointer(17., 17.)], 200, true),
+            (vec![move_pointer(24., 55.)], 220, true),
+            (vec![move_pointer(156., 61.)], 160, true),
+            (vec![move_pointer(200., 100.)], 220, false),
+            (click(17., 17.).into(), 200, true),
+            (vec![move_pointer(200., 100.)], 220, true),
+            (click(200., 100.).into(), 200, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            send_mouse(cx, events);
+            Timer::after(Duration::from_millis(wait_ms)).await;
+            cx.update(|cx| {
+                let state = state.borrow();
+                let panel = state.live[&2].view.read(cx);
+                assert_eq!(
+                    panel.smoke_file_menu_open(),
+                    expected_open,
+                    "file menu smoke step {step}",
+                );
+                if step == 0 {
+                    assert!(panel.smoke_icon_hovered("menu"));
+                }
+                if step == 2 {
+                    assert!(panel.smoke_icon_hovered("location"));
+                }
+            })
+            .unwrap();
+        }
+        println!("File menu handled hover, click and backdrop dismissal");
+        send_mouse(cx, vec![move_pointer(44., 17.)]);
+        Timer::after(Duration::from_millis(120)).await;
+        cx.update(|cx| {
+            assert!(
+                state.borrow().live[&2]
+                    .view
+                    .read(cx)
+                    .smoke_icon_hovered("palette")
+            );
+        })
+        .unwrap();
+        for (x, y, expected) in [
+            (44., 17., PaperColor::Charcoal),
+            (77., 54., PaperColor::White),
+            (150., 54., PaperColor::Charcoal),
+            (81., 90., PaperColor::Slate),
+            (110., 190., PaperColor::Slate),
+        ] {
+            send_mouse(cx, click(x, y).into());
+            Timer::after(Duration::from_millis(180)).await;
+            cx.update(|cx| {
+                let state = state.borrow();
+                let panel = state.live[&2].view.read(cx);
+                assert!(panel.color_picker_open, "palette closed at {x}, {y}");
+                assert_eq!(panel.note.paper, expected, "palette click at {x}, {y}");
+                if y == 190. {
+                    let opacity = panel.note.opacity_percent();
+                    assert!(opacity > storage::Note::MIN_OPACITY_PERCENT && opacity < 100);
+                }
+            })
+            .unwrap();
+        }
+        send_mouse(cx, click(305., 215.).into());
+        Timer::after(Duration::from_millis(180)).await;
+        cx.update(|cx| {
+            assert!(!state.borrow().live[&2].view.read(cx).color_picker_open);
+        })
+        .unwrap();
+        println!("Palette switched theme and swatch, changed opacity, and closed");
         cx.update(|cx| {
             let state = state.borrow();
             for live in state.live.values() {

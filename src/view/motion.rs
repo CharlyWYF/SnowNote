@@ -1,4 +1,5 @@
 use super::*;
+use gpui::prelude::FluentBuilder;
 impl Panel {
     pub fn layout(&mut self, cx: &mut Context<Self>) {
         cx.notify();
@@ -102,7 +103,9 @@ impl Panel {
             self.fade = None;
             self.icon_hover = None;
             self.icon_motion = None;
-            self.color_picker_open = false;
+            self.close_file_menu(cx);
+            self.set_color_picker_open(false, cx);
+            self.palette_transition = None;
             self.commit_rename(true, cx);
             self.folded = true;
             self.text_menu = None;
@@ -131,6 +134,9 @@ impl Panel {
             return;
         }
         self.hover = hover;
+        if !hover {
+            self.close_file_menu(cx);
+        }
         let from = self.alpha;
         let target = if hover { 1. } else { 0. };
         self.fade = Some(cx.spawn(async move |weak, cx| {
@@ -214,34 +220,64 @@ impl Panel {
             "new" => "new",
             "open" => "open",
             "save" => "export",
+            "location" => "打开文件位置",
             "pin" => "pin",
             _ => "close",
         };
         let paper = self.note.paper;
+        let file_action = matches!(key, "new" | "open" | "save" | "location");
         let color = rgb(match (key, hovered, active) {
             ("close", false, _) => paper.accent_color(design::DANGER),
             ("close", true, _) => paper.accent_color(design::DANGER_HOVER),
             (_, true, _) => paper.accent_color(design::INTERACTION_BLUE),
             (_, false, true) => paper.accent_color(Accent::Yellow.rgb()),
-            _ => paper.foreground(),
+            _ => design::toolbar_icon_color(paper),
         });
         design::icon_button(
             key,
-            px(design::TOOLBAR_BUTTON),
+            px(if file_action {
+                36.
+            } else {
+                design::TOOLBAR_BUTTON
+            }),
             px(design::TOOLBAR_ICON),
             format!("{icon}/{frame}"),
             color,
         )
+        .flex_shrink_0()
         .opacity(self.alpha)
+        .map(|button| {
+            if file_action {
+                let surface = Surface::for_paper(paper);
+                button
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(surface.border))
+                    .bg(rgb(if hovered {
+                        surface.hover
+                    } else {
+                        surface.background
+                    }))
+            } else {
+                button
+            }
+        })
         .on_hover(cx.listener(move |panel, inside: &bool, _, cx| {
-            panel.hover_icon(key, label, *inside, cx);
+            if !file_action || panel.file_menu != FileMenu::Closed {
+                panel.hover_icon(key, label, *inside, cx);
+            }
         }))
-        .on_click(cx.listener(move |v, _, _, _| {
+        .on_click(cx.listener(move |v, _, _, cx| {
+            if file_action && v.file_menu == FileMenu::Closed {
+                return;
+            }
             platform::hide_tooltip(v.win);
+            v.close_file_menu(cx);
             match key {
                 "new" => send(Command::New),
                 "open" => send(Command::Open),
                 "save" => send(Command::SaveAs(id)),
+                "location" => send(Command::RevealFileLocation(id)),
                 "pin" => {
                     v.note.pin = !v.note.pin;
                     send(Command::Layout(id))

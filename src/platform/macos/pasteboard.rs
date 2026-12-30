@@ -64,6 +64,21 @@ pub fn open_image(path: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn reveal_in_file_manager(path: &Path, select_file: bool) -> io::Result<()> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let location = NSString::from_str(&path.to_string_lossy());
+    let opened = if select_file {
+        workspace.selectFile_inFileViewerRootedAtPath(Some(&location), ns_string!(""))
+    } else {
+        workspace.openURL(&NSURL::fileURLWithPath(&location))
+    };
+    if opened {
+        Ok(())
+    } else {
+        Err(io::Error::other("Finder 无法打开此位置"))
+    }
+}
+
 // macOS commonly supplies screenshots as TIFF, which SnowNote stores as PNG.
 pub fn clipboard_tiff_as_png() -> Option<Vec<u8>> {
     use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};

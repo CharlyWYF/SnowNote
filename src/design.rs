@@ -1,6 +1,6 @@
 use crate::storage::PaperColor;
 use gpui::*;
-use gpui_component::{Selectable, Theme};
+use gpui_component::Theme;
 use std::time::Duration;
 
 pub const PAPER_RADIUS: f32 = 15.;
@@ -17,8 +17,6 @@ pub const TOOLBAR_ICON: f32 = 16.;
 pub const INTERACTION_BLUE: u32 = 0x78b7ff;
 pub const DANGER: u32 = 0xf37575;
 pub const DANGER_HOVER: u32 = 0xff8e8e;
-pub const COLOR_PICKER_BACKGROUND: u32 = 0xe1e4e9;
-pub const COLOR_PICKER_BORDER: u32 = 0xc8ced7;
 
 pub const DOCK_FRAME_INTERVAL: Duration = Duration::from_millis(8);
 pub const DOCK_OPEN_DURATION: Duration = Duration::from_millis(331);
@@ -69,6 +67,7 @@ pub struct Surface {
     pub muted: u32,
     pub border: u32,
     pub hover: u32,
+    #[cfg(windows)]
     pub accent: u32,
 }
 
@@ -94,6 +93,7 @@ impl Surface {
                 muted: 0x535e6c,
                 border: 0xd6d9de,
                 hover: 0xe9edf4,
+                #[cfg(windows)]
                 accent: 0x315e99,
             }
         } else {
@@ -104,6 +104,7 @@ impl Surface {
                 muted: 0xb4bfd0,
                 border: 0x414955,
                 hover: 0x353d4a,
+                #[cfg(windows)]
                 accent: 0xa7c7ff,
             }
         }
@@ -118,6 +119,10 @@ impl Surface {
         theme.radius = px(POPUP_RADIUS);
         theme.radius_lg = px(PAPER_RADIUS);
     }
+}
+
+pub fn toolbar_icon_color(paper: PaperColor) -> u32 {
+    if paper.is_light() { 0x454a54 } else { 0xd0d3d8 }
 }
 
 pub fn icon_button(
@@ -136,41 +141,4 @@ pub fn icon_button(
         .rounded(px(CONTROL_RADIUS))
         .cursor_pointer()
         .child(svg().path(icon).size(glyph).text_color(color))
-}
-
-pub struct IconPopoverTrigger {
-    button: Stateful<Div>,
-    selected: bool,
-}
-
-impl IconPopoverTrigger {
-    pub fn new(button: Stateful<Div>) -> Self {
-        Self {
-            button,
-            selected: false,
-        }
-    }
-}
-
-impl Selectable for IconPopoverTrigger {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-}
-
-impl IntoElement for IconPopoverTrigger {
-    type Element = Stateful<Div>;
-
-    fn into_element(self) -> Self::Element {
-        if self.selected {
-            self.button.opacity(1.)
-        } else {
-            self.button
-        }
-    }
 }
