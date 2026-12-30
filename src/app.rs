@@ -590,7 +590,11 @@ impl AppState {
                     l.view.update(cx, |v, cx| {
                         if !v.folded && platform::pointer_is_outside(v.win) {
                             v.fade_to(false, cx);
-                            if v.note.edge != 0 && self.reveal.is_none() {
+                            if self.reveal.is_none()
+                                && snownote::docking::Edge::from_saved(v.note.edge).is_some_and(
+                                    |edge| platform::pointer_is_outside_dock(v.win, edge),
+                                )
+                            {
                                 v.fold(cx);
                             }
                         }
@@ -628,9 +632,9 @@ impl AppState {
                 l.view.update(cx, |v, cx| {
                     if !v.folded {
                         v.note.rect = Some(bounds);
-                        if v.note.edge != 0
-                            && self.reveal.is_none()
-                            && platform::pointer_is_outside(v.win)
+                        if self.reveal.is_none()
+                            && snownote::docking::Edge::from_saved(v.note.edge)
+                                .is_some_and(|edge| platform::pointer_is_outside_dock(v.win, edge))
                         {
                             v.fold(cx);
                         } else {

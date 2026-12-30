@@ -264,8 +264,10 @@ impl Placement {
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
                 );
             }
-            if done && !fold && n.edge != 0 && !pointer_is_outside(WindowRef(h)) {
-                track_pointer_leave(h as _, false);
+            if done && !fold && n.edge != 0 {
+                if !pointer_is_outside(WindowRef(h)) {
+                    track_pointer_leave(h as _, false);
+                }
                 watch_dock_pointer(h as _);
             }
             (fold || !done).then(|| {

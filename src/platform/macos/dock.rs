@@ -87,6 +87,23 @@ pub fn contains(frame: NSRect, p: NSPoint) -> bool {
         && (frame.origin.y..frame.origin.y + frame.size.height).contains(&p.y)
 }
 
+pub(super) fn stay_bounds(mut frame: NSRect, edge: Edge) -> NSRect {
+    let margin = f64::from(docking::STAY_MARGIN);
+    if edge != Edge::Left {
+        frame.origin.x -= margin;
+        frame.size.width += margin;
+    }
+    if edge != Edge::Right {
+        frame.size.width += margin;
+    }
+    frame.origin.y -= margin;
+    frame.size.height += margin;
+    if edge != Edge::Top {
+        frame.size.height += margin;
+    }
+    frame
+}
+
 #[test]
 fn folded_hit_area_excludes_previous_content() {
     let area = NSRect::new(NSPoint::new(-1000., 30.), NSSize::new(1000., 800.));

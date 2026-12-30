@@ -41,6 +41,7 @@ struct Native {
     id: u64,
     folded: bool,
     watching: bool,
+    expanded_edge: Option<Edge>,
     inside: bool,
     revealed: bool,
     moving: bool,
@@ -67,6 +68,7 @@ pub fn window_ref(window: &Window) -> WindowRef {
             id: 0,
             folded: false,
             watching: false,
+            expanded_edge: None,
             inside: false,
             revealed: false,
             moving: false,
@@ -122,6 +124,19 @@ pub fn pointer_is_outside(key: WindowRef) -> bool {
     WINDOWS.with_borrow(|map| {
         map.get(&key).is_none_or(|v| {
             !v.moving && !v.animating && !dock::contains(v.win.frame(), NSEvent::mouseLocation())
+        })
+    })
+}
+
+pub fn pointer_is_outside_dock(key: WindowRef, edge: Edge) -> bool {
+    WINDOWS.with_borrow(|map| {
+        map.get(&key).is_none_or(|v| {
+            !v.moving
+                && !v.animating
+                && !dock::contains(
+                    dock::stay_bounds(v.win.frame(), edge),
+                    NSEvent::mouseLocation(),
+                )
         })
     })
 }
@@ -209,10 +224,16 @@ impl Placement {
             let Some(v) = map.get_mut(&key) else {
                 return false;
             };
+            let expanded = done && !folded;
+            let just_expanded = expanded && (v.folded || v.animating);
             v.folded = folded;
             v.animating = !done;
             v.watching = done && n.edge != 0;
-            v.inside = dock::contains(current, NSEvent::mouseLocation());
+            v.expanded_edge = if expanded { edge } else { None };
+            let bounds = v
+                .expanded_edge
+                .map_or(current, |edge| dock::stay_bounds(current, edge));
+            v.inside = just_expanded || dock::contains(bounds, NSEvent::mouseLocation());
             v.revealed
         });
         level(&w, !done || folded || n.pin || revealed);
@@ -260,7 +281,11 @@ fn watch(cx: &mut App) {
                 let mut active = false;
                 for v in map.values_mut().filter(|v| v.watching && !v.moving) {
                     active = true;
-                    let inside = dock::contains(v.win.frame(), NSEvent::mouseLocation());
+                    let frame = v.win.frame();
+                    let bounds = v
+                        .expanded_edge
+                        .map_or(frame, |edge| dock::stay_bounds(frame, edge));
+                    let inside = dock::contains(bounds, NSEvent::mouseLocation());
                     if v.inside != inside {
                         v.inside = inside;
                         if inside && v.folded {

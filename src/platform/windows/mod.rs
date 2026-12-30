@@ -189,7 +189,12 @@ unsafe extern "system" fn moves(
     mode: usize,
 ) -> LRESULT {
     unsafe {
-        let expanded_dock = matches!(mode, DOCKED_LEFT | DOCKED_RIGHT | DOCKED_TOP);
+        let dock_edge = match mode {
+            DOCKED_LEFT => Some(Edge::Left),
+            DOCKED_RIGHT => Some(Edge::Right),
+            DOCKED_TOP => Some(Edge::Top),
+            _ => None,
+        };
         // Report deactivation straight from Win32 instead of relying only on
         // GPUI's async activation observers and foreground-window checks.
         if (msg == WM_ACTIVATE && (wp as u32 & 0xffff) == WA_INACTIVE)
@@ -198,9 +203,9 @@ unsafe extern "system" fn moves(
             send(Command::Blur(id as u64));
         }
         if msg == WM_TIMER && wp == DOCK_POINTER_TIMER {
-            if expanded_dock
-                && dock_pointer_is_watched(h)
-                && pointer_is_outside(WindowRef(h as isize))
+            if dock_pointer_is_watched(h)
+                && dock_edge
+                    .is_some_and(|edge| pointer_is_outside_dock(WindowRef(h as isize), edge))
             {
                 send(Command::PointerLeft(id as u64));
             }
@@ -214,7 +219,7 @@ unsafe extern "system" fn moves(
             if NOTE_POINTERS.with_borrow_mut(|notes| notes.insert(h as isize)) {
                 send(Command::PointerEntered(id as u64));
             }
-            if expanded_dock {
+            if dock_edge.is_some() {
                 watch_dock_pointer(h);
             }
         }
@@ -366,7 +371,15 @@ pub fn rect(WindowRef(h): WindowRef) -> [i32; 4] {
     }
 }
 
-pub fn pointer_is_outside(WindowRef(h): WindowRef) -> bool {
+pub fn pointer_is_outside(key: WindowRef) -> bool {
+    pointer_outside_bounds(key, None)
+}
+
+pub fn pointer_is_outside_dock(key: WindowRef, edge: Edge) -> bool {
+    pointer_outside_bounds(key, Some(edge))
+}
+
+fn pointer_outside_bounds(WindowRef(h): WindowRef, edge: Option<Edge>) -> bool {
     if NOTE_RESIZE.get() == h
         || NOTE_DRAG.with_borrow(|drag| drag.as_ref().is_some_and(|drag| drag.window as isize == h))
     {
@@ -375,9 +388,24 @@ pub fn pointer_is_outside(WindowRef(h): WindowRef) -> bool {
     unsafe {
         let mut point: POINT = zeroed();
         let mut bounds: RECT = zeroed();
-        GetCursorPos(&mut point) != 0
-            && GetWindowRect(h as _, &mut bounds) != 0
-            && !contains(bounds, point)
+        if GetCursorPos(&mut point) == 0 || GetWindowRect(h as _, &mut bounds) == 0 {
+            return false;
+        }
+        if let Some(edge) = edge {
+            let dpi = GetDpiForWindow(h as _).max(96) as i32;
+            let margin = (docking::STAY_MARGIN * dpi + 48) / 96;
+            if edge != Edge::Left {
+                bounds.left -= margin;
+            }
+            if edge != Edge::Right {
+                bounds.right += margin;
+            }
+            if edge != Edge::Top {
+                bounds.top -= margin;
+            }
+            bounds.bottom += margin;
+        }
+        !contains(bounds, point)
     }
 }
 

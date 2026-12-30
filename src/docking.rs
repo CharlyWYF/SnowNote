@@ -21,6 +21,7 @@ impl Edge {
 
 pub const TAB_WIDTH: i32 = 168;
 pub const TAB_HEIGHT: i32 = 144;
+pub const STAY_MARGIN: i32 = 20;
 
 pub fn snap(left: f64, right: f64, top: f64, previous: Option<Edge>) -> Option<Edge> {
     let threshold = |edge| if previous == Some(edge) { 6. } else { 12. };
